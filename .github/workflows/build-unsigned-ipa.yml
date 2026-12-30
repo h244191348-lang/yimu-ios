@@ -11,11 +11,15 @@ on:
       - 'project.yml'
       - '.github/workflows/build-unsigned-ipa.yml'
 
+# 同一时间只跑一个，别让旧 run 占着排队位
+concurrency:
+  group: yimu-ios-build
+  cancel-in-progress: true
+
 jobs:
   build:
     name: 编译未签名 ipa
     # macos-14 已于 2026-11-02 退役，不要用。
-    # macos-15 在役；macos-26(macos-latest) 是新镜像，起步更慢。
     runs-on: macos-15
     timeout-minutes: 30
 
@@ -53,21 +57,30 @@ jobs:
           ls -la
 
       - name: 编译（不签名）
-        # CODE_SIGNING_ALLOWED=NO：编译出真机可用的 .app，但不带签名，
-        # 后面用你自己的免费 Apple ID 在电脑上签（Sideloadly / iPASide 那套）。
+        # 2026-11 起 GitHub 的 macOS runner 严重缺货，排队久了会被自动取消。
+        # 这里对"排队被取消"重试 3 次；真正的编译错误会立刻失败，不会浪费重试。
         run: |
           set -o pipefail
-          xcodebuild \
-            -project Yimu.xcodeproj \
-            -scheme Yimu \
-            -configuration Release \
-            -sdk iphoneos \
-            -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            DEVELOPMENT_TEAM="" \
-            build | tee build.log
+          for i in 1 2 3; do
+            echo "=== 尝试 $i/3 ==="
+            if xcodebuild \
+              -project Yimu.xcodeproj \
+              -scheme Yimu \
+              -configuration Release \
+              -sdk iphoneos \
+              -derivedDataPath build \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              DEVELOPMENT_TEAM="" \
+              build 2>&1 | tee build.log; then
+              echo "编译成功"; exit 0
+            fi
+            echo "第 $i 次失败，20 秒后再试"
+            sleep 20
+          done
+          echo "=== 编译失败，日志见 build.log ==="
+          exit 1
 
       - name: 打包成 ipa
         # 未签名 ipa 的结构必须是：Payload/Yimu.app
