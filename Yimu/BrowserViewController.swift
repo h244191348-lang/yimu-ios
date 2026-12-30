@@ -153,7 +153,14 @@ final class BrowserViewController: UIViewController {
         }
         cues = []
         preparedUntil = info.time
+        // blob: / 页面内嵌流（MSE）原生侧读不到，只能换路子
+        if let scheme = info.url.scheme, scheme != "https" && scheme != "http" {
+            statusLabel.text = "这个站的视频是 \(info.kind)（\(scheme): 页面内嵌流），原生侧取不到音轨\n换普通 MP4 直链的站，或改走 Hearvia 那条路（听系统声音，不挑源）"
+            translating = false
+            return
+        }
         let cookies = await pageCookies()
+        let identity = await pageIdentity()
         var note = "正在预读音轨…"
         if !info.kind.isEmpty { note += "（\(info.kind)）" }
         if !info.playing { note += "，视频现在是暂停的" }
@@ -180,7 +187,7 @@ final class BrowserViewController: UIViewController {
                     preparedUntil = end
                     var stage = "取音轨"
                     do {
-                        let segments = try await AudioExtractor.segments(url: info.url, from: from, seconds: end - from, cookies: cookies)
+                        let segments = try await AudioExtractor.segments(url: info.url, from: from, seconds: end - from, cookies: cookies, referer: identity.referer, userAgent: identity.userAgent)
                         stage = "送台式机"
                         for segment in segments {
                             if Task.isCancelled { return }
@@ -195,7 +202,7 @@ final class BrowserViewController: UIViewController {
                         if Task.isCancelled || isCancellation(error) { break }
                         let detail = describe(error)
                         if stage == "取音轨" {
-                            statusLabel.text = "取音轨失败：\(detail)\n这个站的视频源可能是 HLS／加密／防盗链，App 读不到音轨（换普通 MP4 直链，或改走 Hearvia 那条路）"
+                            statusLabel.text = "取音轨失败：\(detail)\n源=\(info.kind) \(info.url.absoluteString)\nHLS／加密／防盗链的站 App 读不到音轨，换普通 MP4 直链，或改走 Hearvia 那条路"
                         } else {
                             statusLabel.text = "\(stage)失败：\(detail)"
                         }
@@ -224,14 +231,21 @@ final class BrowserViewController: UIViewController {
         return (url, time, duration, kind, playing)
     }
 
-    /// 页面里已有的 Cookie：有些站的音轨要带登录态才给。AVURLAsset 的媒体请求
-    /// 默认读 HTTPCookieStorage.shared，把网页里的 Cookie 放进去就带上了。
+    /// 页面里已有的 Cookie：有些站的音轨要带登录态才给。
     private func pageCookies() async -> [HTTPCookie] {
         await withCheckedContinuation { continuation in
             webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
                 continuation.resume(returning: cookies)
             }
         }
+    }
+
+    /// 页面自己的 UA 和地址：取音轨时原样带给媒体请求（防盗链站大多要 Referer）。
+    private func pageIdentity() async -> (referer: String, userAgent: String) {
+        let script = "(function(){var v=window.__yimu;if(!v)return null;return {ua:v.userAgent?v.userAgent():'',ref:v.pageURL?v.pageURL():''};})()"
+        guard let value = try? await webView.evaluateJavaScript(script),
+              let object = value as? [String: Any] else { return ("", "") }
+        return (object["ref"] as? String ?? "", object["ua"] as? String ?? "")
     }
 
     /// 取消是用户自己按了停止，不算错误。

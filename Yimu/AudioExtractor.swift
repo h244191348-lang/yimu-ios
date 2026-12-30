@@ -31,13 +31,28 @@ enum AudioExtractor {
     private static let frameSeconds = 0.02
 
     /// 读 [start, start+seconds) 这一段音频，切成若干可送去识别的小段。
-    static func segments(url: URL, from start: Double, seconds: Double, cookies: [HTTPCookie] = []) async throws -> [AudioSegment] {
-        // 有些站的音轨要带页面 Cookie 才给。AVURLAsset 的媒体请求默认读
-        // HTTPCookieStorage.shared，把网页里已有的 Cookie 放进去就带上了。
+    ///
+    /// - Parameters:
+    ///   - cookies: 网页里已有的 Cookie。有些站的音轨要登录态才给。
+    ///   - referer: 页面地址。很多站有防盗链，媒体请求不带 Referer 就被拒。
+    ///   - userAgent: 页面自己的浏览器 UA。有些 CDN 会按 UA 判断是不是真实浏览器。
+    static func segments(url: URL, from start: Double, seconds: Double,
+                         cookies: [HTTPCookie] = [], referer: String = "",
+                         userAgent: String = "") async throws -> [AudioSegment] {
+        // 页面里已有的 Cookie 也放一份进共享存储，部分站点走这条
         for cookie in cookies {
             HTTPCookieStorage.shared.setCookie(cookie)
         }
-        let asset = AVURLAsset(url: url)
+        // AVURLAsset 默认不带自定义头，媒体请求会缺 Referer / 浏览器 UA。
+        // 这两个键是私有键（侧载不涉及 App Store 审核），字符串字面量写法在
+        // Swift 里可用；带上以后防盗链的站也能取到音轨。
+        var headers: [String: String] = [:]
+        if !referer.isEmpty { headers["Referer"] = referer }
+        if !userAgent.isEmpty { headers["User-Agent"] = userAgent }
+        var options: [String: Any] = [:]
+        if !headers.isEmpty { options["AVURLAssetHTTPHeaderFieldsKey"] = headers }
+        if !cookies.isEmpty { options["AVURLAssetHTTPCookiesKey"] = cookies }
+        let asset = AVURLAsset(url: url, options: options.isEmpty ? nil : options)
         let tracks = try await asset.loadTracks(withMediaType: .audio)
         guard let track = tracks.first else { throw AudioError.noAudio }
         let reader = try AVAssetReader(asset: asset)

@@ -186,6 +186,9 @@
       try { return new URL(raw, document.baseURI || location.href).href; } catch (e) { return null; }
     },
     currentTime() { return video ? video.currentTime : 0; },
+    // 页面自己的 UA 和地址：取音轨时原样带上（防盗链站大多要 Referer + 浏览器 UA）
+    userAgent() { try { return navigator.userAgent || ''; } catch (e) { return ''; } },
+    pageURL() { try { return location.href || ''; } catch (e) { return ''; } },
     // 正在播吗（原生侧用它提醒用户先把正片播起来）
     playing() { return !!video && !video.paused && !video.ended; },
     // 视频源是什么类型：原生侧据此判断能不能取到音轨
