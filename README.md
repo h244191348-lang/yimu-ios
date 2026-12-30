@@ -29,7 +29,8 @@ iOS 的 `.ipa` 只能在 macOS 上编译出来，但**编译用的机器不必�
 
 ```powershell
 # 1. 双击 app-src\toolbox\push-to-github.cmd，按提示填 GitHub 仓库地址
-# 2. 打开仓库的 Actions 页，等「构建未签名 ipa」跑完，下载 Artifacts 里的 Yimu-unsigned-ipa
+# 2. 打开仓库的 Actions 页，等「构建未签名 ipa」跑完，
+#    在 Artifacts 里下载 Yimu-unsigned-ipa-*（解包出来就是 ipa）
 # 3. 用你现有的侧载工具（iPASide / Sideloadly）用自己的免费 Apple ID 签名，装进 iPhone
 ```
 
@@ -37,6 +38,30 @@ iOS 的 `.ipa` 只能在 macOS 上编译出来，但**编译用的机器不必�
 **签名 7 天过期，一周重签一次** —— 和你现在给 XToys 续签是同一套流程。
 
 > 公开仓库的 macOS runner 免费；私有仓库也够用（免费额度折算约 200 分钟/月）。
+
+#### 为什么流水线里排了四条
+
+2026-11 起 GitHub 的 macOS runner 严重缺货，一个池子可能排队十几分钟。
+流水线同时排 `macos-15` / `macos-15-intel` / `macos-26` / `macos-26-intel` 四条，
+这四个标签分属不同机器池，谁先腾出空位谁先跑，谁先跑完谁先出 ipa。
+（`macos-14` 已于 2026-11-02 退役，不能用。）
+
+#### 一个坑：Info.plist 千万别交给 XcodeGen
+
+如果 `project.yml` 里写了
+
+```yaml
+info:
+  path: Yimu/Info.plist
+```
+
+XcodeGen 会用它自己的默认模板**整个覆盖**这个文件 ——
+结果 `NSAppTransportSecurity`（局域网 HTTP 放行）、`NSLocalNetworkUsageDescription`
+（iOS 14+ 访问局域网的用途说明）、`CFBundleDisplayName`、屏幕方向全丢，
+装到手机上连台式机都连不上。
+
+本项目改用 `INFOPLIST_FILE: Yimu/Info.plist` 直接指向自己的文件，XcodeGen 不再插手；
+流水线里还加了硬校验：成品 ipa 的 `Info.plist` 缺关键键就直接判失败，不会再悄悄出一个装上不能用的包。
 
 ### 有 Mac 的老办法（依然有效）
 
@@ -94,7 +119,9 @@ open Yimu.xcodeproj     # Signing 里把 Team 改成你自己的（免费 Apple 
 
 ## 四、已知限制（写代码时就在，编译前请知悉）
 
-- **这份源码没有经过编译验证**：编写环境是 Windows，没有 Xcode，也没有 iPhone，**没有跑过一次真机**。第一次编译可能需要修几个小问题（Swift 版本、签名、工程设置）。
+- **这份源码已经在 GitHub Actions 的 macOS 云机器上编译通过了**（Xcode 26.4 / iOS SDK 26.5，
+  产物是 arm64、最低系统 iOS 16.0 的未签名 ipa）。但**仍然没有在真机上跑过** ——
+  装进 iPhone 之后的实际播放、字幕位置、局域网权限弹窗，需要你实机确认。
 - **视频直链要能独立读取音轨**：需要登录态、加密或防盗链的站点，App 取不到音轨 → 就没法翻译（页面照常能播，但没有字幕）。
 - **识别语言**：目前固定英语（`/speech/en`），界面里还没做语言切换；台式机那侧支持 en/ja/ko/de/fr/es/ru/auto。
 - **字幕显示在原视频上**，视频在页面里缩放或滚动时字幕跟着走（注入脚本用 `requestAnimationFrame` 跟随）。
