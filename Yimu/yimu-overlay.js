@@ -505,7 +505,15 @@
   }
 
   // 给原生侧看的实时状态
+  function rectOf(el) {
+    if (!el || !el.getBoundingClientRect) return null;
+    const r = el.getBoundingClientRect();
+    return [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)];
+  }
+
   function tapDiag() {
+    const zhEl = overlay && overlay.querySelector('.yimu-zh');
+    const parent = overlay && overlay.parentElement;
     return {
       mode: tapMode,
       nodeKind: tapProc && tapProc.port ? 'worklet' : (tapProc ? 'scriptprocessor' : 'none'),
@@ -523,6 +531,15 @@
       videoReady: video ? video.readyState : null,
       videoTime: video ? video.currentTime : 0,
       videoDuration: video ? video.duration : 0,
+      videoRect: rectOf(video),
+      // 字幕层：到底有没有画出来
+      cueCount: cues.length,
+      overlayExists: !!overlay,
+      overlayOpacity: overlay ? overlay.style.opacity : null,
+      overlayText: zhEl ? String(zhEl.textContent || '').slice(0, 80) : '',
+      overlayRect: rectOf(overlay),
+      overlayParent: parent ? (parent.id || parent.className || parent.tagName) : null,
+      overlayParentPosition: parent ? getComputedStyle(parent).position : null,
       mediaURL: video ? (video.currentSrc || video.src || '') : '',
       pageURL: location.href
     };

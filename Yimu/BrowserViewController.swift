@@ -25,6 +25,11 @@ final class BrowserViewController: UIViewController {
     private let overlayScript: String
     private let bridge = TapBridge()
 
+    // 原生字幕条：页面里那层盖万一没画出来，这里还有一份，保证看得到字
+    private let captionBox = UIView()
+    private let captionZh = UILabel()
+    private let captionSrc = UILabel()
+
     private var worker: Task<Void, Never>?
     private var workerToken = 0
     private var cues: [Caption] = []
@@ -123,6 +128,8 @@ final class BrowserViewController: UIViewController {
         addressField.widthAnchor.constraint(greaterThanOrEqualToConstant: 120).isActive = true
         addressField.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
+        setupCaptionBox()
+
         navigationItem.rightBarButtonItems = [
             UIBarButtonItem(title: "译幕", style: .done, target: self, action: #selector(toggleTranslate)),
             UIBarButtonItem(image: UIImage(systemName: "gearshape"), style: .plain, target: self, action: #selector(openSettings))
@@ -130,6 +137,66 @@ final class BrowserViewController: UIViewController {
         navigationItem.leftBarButtonItem = UIBarButtonItem(title: "后退", style: .plain, target: self, action: #selector(goBack))
 
         load(URL(string: "https://www.bing.com")!)
+    }
+
+    // MARK: - 原生字幕条
+
+    /// 页面里那层字幕盖要是没画出来（某些站的播放器结构很怪），
+    /// 原生这边还有一份，横在画面底下，保证看得到字。
+    private func setupCaptionBox() {
+        captionBox.backgroundColor = UIColor(red: 0, green: 0, blue: 0, alpha: 0.62)
+        captionBox.layer.cornerRadius = 10
+        captionBox.isHidden = true
+        captionBox.translatesAutoresizingMaskIntoConstraints = false
+
+        captionZh.textColor = .white
+        captionZh.font = UIFont.systemFont(ofSize: 19, weight: .semibold)
+        captionZh.numberOfLines = 2
+        captionZh.textAlignment = .center
+
+        captionSrc.textColor = UIColor(red: 0.85, green: 0.90, blue: 0.91, alpha: 1)
+        captionSrc.font = UIFont.systemFont(ofSize: 13)
+        captionSrc.numberOfLines = 2
+        captionSrc.textAlignment = .center
+
+        let stack = UIStackView(arrangedSubviews: [captionZh, captionSrc])
+        stack.axis = .vertical
+        stack.spacing = 2
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        captionBox.addSubview(stack)
+        view.addSubview(captionBox)
+
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: captionBox.topAnchor, constant: 8),
+            stack.bottomAnchor.constraint(equalTo: captionBox.bottomAnchor, constant: -8),
+            stack.leadingAnchor.constraint(equalTo: captionBox.leadingAnchor, constant: 12),
+            stack.trailingAnchor.constraint(equalTo: captionBox.trailingAnchor, constant: -12),
+            captionBox.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
+            captionBox.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            captionBox.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -10)
+        ])
+    }
+
+    /// 按画面当前时间挑一条字幕，画到原生字幕条上
+    private func updateNativeCaption(now: Double) {
+        var hit: Caption? = nil
+        for cue in cues where now >= cue.start && now < cue.end {
+            hit = cue
+            break
+        }
+        if hit == nil {
+            for cue in cues where now >= cue.start - 8 && now <= cue.end + 12 {
+                hit = cue
+            }
+        }
+        if let cue = hit {
+            captionZh.text = cue.zh
+            captionSrc.text = cue.src
+            captionSrc.isHidden = cue.src.isEmpty
+            captionBox.isHidden = false
+        } else {
+            captionBox.isHidden = true
+        }
     }
 
     // MARK: - 页面
@@ -159,6 +226,7 @@ final class BrowserViewController: UIViewController {
             worker?.cancel()
             worker = nil
             stopTap()
+            captionBox.isHidden = true
             statusLabel.text = "已停止，字幕保留"
             return
         }
@@ -182,6 +250,17 @@ final class BrowserViewController: UIViewController {
         downloadSegments = 0
         downloadSent = 0
         downloadDecodeUntil = -1
+
+        // 字幕条跟着画面时间走（页面里那层盖 + 原生这条，双保险）
+        let token = workerToken
+        Task { [weak self] in
+            while let self = self {
+                try? await Task.sleep(nanoseconds: 400_000_000)
+                guard self.translating, self.workerToken == token else { return }
+                let now = await self.currentTime()
+                self.updateNativeCaption(now: now)
+            }
+        }
 
         // 主路：页面内收音
         let mode = await startTap()
@@ -419,8 +498,17 @@ final class BrowserViewController: UIViewController {
             // 字幕时间就是文件里的时间，也就是画面时间 —— 严格对齐，不追不赶。
             var firstWindow = true
             var desktopChecked = false
+            var lastDiag = Date()
             while !Task.isCancelled {
                 let now = await currentTime()
+                // 页面里字幕盖的状态也要看着：它要是没画出来，原生那条顶上
+                if Date().timeIntervalSince(lastDiag) > 5 {
+                    lastDiag = Date()
+                    if let diag = await pageDiag() {
+                        tapDiag = diag
+                        Diagnostics.send(["stage": "page-diag", "diag": diag, "sent": downloadSegments])
+                    }
+                }
                 if downloadDecodeUntil < 0 { downloadDecodeUntil = now }
                 if now + 20 > downloadDecodeUntil {
                     if !desktopChecked {
