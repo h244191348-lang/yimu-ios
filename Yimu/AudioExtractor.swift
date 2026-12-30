@@ -30,6 +30,11 @@ enum AudioExtractor {
     private static let frameSize = 320          // 20 ms
     private static let frameSeconds = 0.02
 
+    /// 把一整段 16k 单声道 PCM 切成能送去识别的小段（2.9 的原生下载路线用）
+    static func segment(pcm: Data, start: Double = 0) -> [AudioSegment] {
+        split(pcm: pcm, start: start)
+    }
+
     /// 读 [start, start+seconds) 这一段音频，切成若干可送去识别的小段。
     ///
     /// - Parameters:

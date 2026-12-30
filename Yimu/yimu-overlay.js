@@ -3,10 +3,15 @@
 // 另外给 video 挂一条 WebVTT 字幕轨：iOS 万一把视频接管进系统播放器，
 // 页面上的覆盖层会看不见，这条轨就是字幕的备份。
 //
-// 2.8 起多了一件事：在页面里直接「收声音」——
-// 视频本来就在这个页面上播着，用 Web Audio 把正在播的音频取出来，
-// 一小段一小段交回原生。这样不用再去下载视频文件，
-// 防盗链、403、blob/HLS 这些坑全都绕开了。
+// 2.9 改的是「怎么把声音拿到手」：
+//   2.8 直接把正在播的那个 video 接到 Web Audio 上 —— 跨域数据被判成污染，
+//   WebKit 按规范把这个元素静音，于是「本来有声音，开翻译后就没声音了」，
+//   而且采到的也是静音。
+//   2.9 改成：先探媒体域名给不给 CORS 头，
+//     给 CORS  -> 直接接正在播的那个（数据干净，声音不受影响）
+//     不给     -> 另开一个「影子 video」（同一份地址）去收音，
+//                  正在播的那个一个字都不碰，声音绝对安全；
+//                  影子采不到声音就交给原生侧去下载文件（见 MediaDownloader）。
 (() => {
   if (window.__yimu) return;
 
@@ -177,28 +182,24 @@
     video.addEventListener('seeked', paint);
     video.addEventListener('play', paint);
     video.addEventListener('pause', paint);
-    // 拖了进度：收音的音频和画面对不上了，丢掉重来
     video.addEventListener('seeking', () => {
       tapReset();
       nativePost({ t: 'reset' });
-    });
-    video.addEventListener('play', () => {
-      if (tapCtx && tapCtx.state === 'suspended') tapCtx.resume().catch(() => {});
     });
     requestAnimationFrame(follow);
     paint();
     return true;
   }
 
-  // ================= 页面内收音（WatchTranslate 那一套） =================
+  // ================= 页面内收音 =================
 
   let tapCtx = null, tapSource = null, tapProc = null;
+  let tapEl = null;                 // 被接上 Web Audio 的那个元素（2.9 可能是影子）
   let tapOn = false, tapStarting = false, tapRate = 48000;
   let tapParts = [], tapSamples = 0, tapPeak = 0, tapQuiet = 0;
+  let tapFrames = 0, tapMode = '', tapCors = null;
   let tapGestureHooked = false;
 
-  // 页面 → 原生。原生侧收不到消息就说明这条路走不通，
-  // 原生会退回到「自己去下载视频」那条老路。
   function nativePost(obj) {
     try {
       const h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.yimu;
@@ -211,7 +212,6 @@
     tapParts = []; tapSamples = 0; tapPeak = 0; tapQuiet = 0;
   }
 
-  // 浏览器给的是 44.1k/48k，这里降成 16k 单声道 Int16（台式机就吃这个格式）
   function to16k(parts, n, rate) {
     const all = new Float32Array(n);
     let off = 0;
@@ -252,12 +252,14 @@
     nativePost({ t: 'pcm', b64: b64of(new Uint8Array(pcm.buffer)), time: t });
   }
 
-  // 两条采集路（ScriptProcessor / AudioWorklet）最后都汇到这里
   function handleFrames(chans, rate) {
     if (!tapOn) return;
-    if (!video || video.paused || video.seeking || video.ended) { tapReset(); return; }
+    tapFrames++;
     const n = chans[0] ? chans[0].length : 0;
     if (!n) return;
+    // 影子元素自己的播放状态才算数：正在播的那个暂停了也不影响影子
+    const el = tapEl || video;
+    if (!el || el.paused || el.seeking || el.ended) { tapReset(); return; }
     const data = new Float32Array(n);
     for (const ch of chans) {
       for (let i = 0; i < n; i++) data[i] += ch[i] / chans.length;
@@ -269,7 +271,6 @@
     tapPeak = Math.max(tapPeak, rms);
     if (rms < 0.0015) tapQuiet += seconds; else tapQuiet = 0;
     tapParts.push(data); tapSamples += data.length;
-    // 一段 1.5~4 秒：太短识别不准，太长字幕跟不上画面
     if ((tapSamples / rate > 1.5 && tapQuiet > 0.22) || tapSamples / rate >= 4.0) tapFlush();
   }
 
@@ -280,7 +281,6 @@
     handleFrames(chans, input.sampleRate);
   }
 
-  // AudioWorklet 版本的采集器：把每帧音频拷出来送到主线程
   const WORKLET_CODE = `
   class YimuTap extends AudioWorkletProcessor {
     process(inputs) {
@@ -323,12 +323,50 @@
     return node;
   }
 
+  // 探一下媒体域名给不给 CORS 头。
+  // 不给的话数据就是「污染」的：WebKit 会把接上 Web Audio 的那个元素静音，
+  // 采到的也是静音 —— 这正是 2.8「本来有声音，开翻译后就没声音了」的原因。
+  function probeCORS(url) {
+    return fetch(url, { method: 'GET', headers: { Range: 'bytes=0-1' }, cache: 'no-store' })
+      .then(function (r) {
+        return { ok: true, status: r.status, acao: r.headers.get('access-control-allow-origin') || '' };
+      })
+      .catch(function (e) {
+        return { ok: false, error: String((e && e.message) || e) };
+      });
+  }
+
+  // 影子元素：另开一个 video 播同一份地址，专门用来收音。
+  // 正在播的那个一个字都不碰，所以声音绝对不会被影响。
+  function makeGhost(url, useCORS) {
+    const g = document.createElement('video');
+    g.muted = true;
+    g.playsInline = true;
+    g.setAttribute('playsinline', '');
+    g.preload = 'auto';
+    if (useCORS) g.crossOrigin = 'anonymous';
+    g.src = url;
+    return g;
+  }
+
+  function waitPlayable(el, ms) {
+    return new Promise(function (resolve) {
+      if (el.readyState >= 3) { resolve(true); return; }
+      let done = false;
+      const ok = function () { if (done) return; done = true; resolve(true); };
+      const bad = function () { if (done) return; done = true; resolve(false); };
+      el.addEventListener('loadeddata', ok, { once: true });
+      el.addEventListener('error', bad, { once: true });
+      setTimeout(bad, ms);
+    });
+  }
+
   // 浏览器可能因为「没有用户手势」不让 AudioContext 跑起来，
   // 这时候装个手势钩子：用户一碰页面就自动重开一次。
   function tapHookGesture() {
     if (tapGestureHooked) return;
     tapGestureHooked = true;
-    const go = () => {
+    const go = function () {
       if (tapOn || tapStarting) return;
       tapStarting = true;
       tapStartAsync();
@@ -343,11 +381,22 @@
       nativePost({ t: 'tap', state: 'failed', why: 'no-audio-api', text: '这个浏览器不支持页面内收音' });
       return;
     }
+    const mediaURL = video ? (video.currentSrc || video.src || '') : '';
+    if (!mediaURL) {
+      nativePost({ t: 'tap', state: 'failed', why: 'no-video', text: '页面里没找到视频地址' });
+      return;
+    }
+    // 先探 CORS，决定是接正在播的那个还是另开影子
+    tapCors = await probeCORS(mediaURL);
+    const clean = !!(tapCors && tapCors.ok);
+    tapMode = clean ? 'direct' : 'ghost';
+    nativePost({ t: 'probe', cors: tapCors, mode: tapMode, mediaURL: mediaURL });
+
     let ctx = null;
     try {
       ctx = new Context();
-      // 先把上下文跑起来，再碰 video。
-      // 顺序反了的话，video 的声音会被改道到一个跑不动的上下文里，视频就哑了。
+      // 先把上下文跑起来，再碰元素。
+      // 顺序反了的话，元素的音频会被改道进一个跑不动的上下文里，就哑了。
       const res = await Promise.race([
         ctx.resume().then(() => 'ok'),
         new Promise((r) => setTimeout(() => r('timeout'), 2500))
@@ -355,30 +404,61 @@
       if (ctx.state !== 'running') {
         throw new Error(res === 'timeout' ? 'resume-timeout' : 'suspended');
       }
-      // 采集节点先建好再建 source：一旦 createMediaElementSource 生效，
-      // video 的声音就被改道进 ctx 了，这时候再失败就会把视频搞哑。
-      // 优先 AudioWorklet（Safari 新版本把 ScriptProcessor 标记成过时，
-      // 早晚要拿掉），拿不到再退回 ScriptProcessor。
+
+      // 采集节点先建好再建 source：一旦接上元素，音频就被改道了，
+      // 这时候再失败就会把元素搞哑。
       let node = await makeWorklet(ctx);
+      let nodeKind = 'worklet';
       if (!node && ctx.createScriptProcessor) {
         const proc = ctx.createScriptProcessor(4096, 2, 1);
         proc.onaudioprocess = tapAudio;
         node = proc;
+        nodeKind = 'scriptprocessor';
       }
       if (!node) throw new Error('no-capture-node');
-      const source = ctx.createMediaElementSource(video);
-      source.connect(ctx.destination);        // 视频照常出声
+
+      let target = video;
+      if (!clean) {
+        // 数据是污染的：绝不能接正在播的那个（接了它就会被静音），
+        // 另开一个影子去收音，正片的声音一根汗毛都不动。
+        const ghost = makeGhost(mediaURL, false);
+        document.body.appendChild(ghost);
+        const playable = await waitPlayable(ghost, 8000);
+        if (!playable) {
+          try { ghost.removeAttribute('src'); ghost.load(); ghost.remove(); } catch (e) {}
+          throw new Error('ghost-cannot-load');
+        }
+        try { await ghost.play(); } catch (e) {}
+        tapEl = ghost;
+        target = ghost;
+      }
+
+      const source = ctx.createMediaElementSource(target);
+      if (clean) {
+        source.connect(ctx.destination);   // 数据干净：声音照旧从 destination 出
+      } else {
+        // 影子只用来取数据，不接 destination —— 影子不出声，正片也不受影响
+        tapEl.muted = true;
+      }
       source.connect(node);
-      node.connect(ctx.destination);
+      if (clean) node.connect(ctx.destination);
+
       tapCtx = ctx; tapSource = source; tapProc = node;
       tapRate = ctx.sampleRate || 48000;
       tapOn = true; tapStarting = false;
-      nativePost({ t: 'tap', state: 'running', rate: tapRate });
+      nativePost({
+        t: 'tap', state: 'running', mode: tapMode, nodeKind: nodeKind,
+        rate: tapRate, cors: tapCors,
+        ctxState: ctx.state, ctxTime: ctx.currentTime
+      });
       hint('已经在收声音了');
     } catch (e) {
       tapOn = false; tapStarting = false;
       try { if (ctx) await ctx.close(); } catch (e2) {}
-      nativePost({ t: 'tap', state: 'failed', why: 'start-failed', text: String((e && e.message) || e) });
+      nativePost({
+        t: 'tap', state: 'failed', why: 'start-failed',
+        text: String((e && e.message) || e), mode: tapMode, cors: tapCors
+      });
       tapHookGesture();
     }
   }
@@ -402,14 +482,44 @@
         tapProc.disconnect();
       }
     } catch (e) {}
-    // 媒体的音频已经改道进 ctx 了，这里不能 close ctx，
-    // 关了视频就没声音。断开采集节点，再把 source 接回 destination 就行。
+    // 2.9：影子元素整个扔掉，别让它接着下载。
+    // 正在播的那个如果是「数据干净」模式接上去的，声音要接回 destination。
     try {
-      if (tapSource && tapCtx) { tapSource.disconnect(); tapSource.connect(tapCtx.destination); }
+      if (tapSource && tapCtx && tapMode === 'direct') {
+        tapSource.disconnect();
+        tapSource.connect(tapCtx.destination);
+      }
     } catch (e) {}
-    tapProc = null;
+    if (tapEl && tapEl !== video) {
+      try { tapEl.pause(); tapEl.removeAttribute('src'); tapEl.load(); tapEl.remove(); } catch (e) {}
+    }
+    tapEl = null; tapProc = null; tapSource = null;
     tapReset();
     nativePost({ t: 'tap', state: 'stopped' });
+  }
+
+  // 给原生侧看的实时状态
+  function tapDiag() {
+    return {
+      mode: tapMode,
+      nodeKind: tapProc && tapProc.port ? 'worklet' : (tapProc ? 'scriptprocessor' : 'none'),
+      frames: tapFrames,
+      peak: tapPeak,
+      samples: tapSamples,
+      ctxState: tapCtx ? tapCtx.state : 'none',
+      ctxTime: tapCtx ? tapCtx.currentTime : 0,
+      cors: tapCors,
+      ghostReady: tapEl ? tapEl.readyState : -1,
+      ghostPaused: tapEl ? tapEl.paused : null,
+      videoPaused: video ? video.paused : null,
+      videoMuted: video ? video.muted : null,
+      videoVolume: video ? video.volume : null,
+      videoReady: video ? video.readyState : null,
+      videoTime: video ? video.currentTime : 0,
+      videoDuration: video ? video.duration : 0,
+      mediaURL: video ? (video.currentSrc || video.src || '') : '',
+      pageURL: location.href
+    };
   }
 
   window[MARK] = {
@@ -421,12 +531,9 @@
       try { return new URL(raw, document.baseURI || location.href).href; } catch (e) { return null; }
     },
     currentTime() { return video ? video.currentTime : 0; },
-    // 页面自己的 UA 和地址：取音轨时原样带上（防盗链站大多要 Referer + 浏览器 UA）
     userAgent() { try { return navigator.userAgent || ''; } catch (e) { return ''; } },
     pageURL() { try { return location.href || ''; } catch (e) { return ''; } },
-    // 正在播吗（原生侧用它提醒用户先把正片播起来）
     playing() { return !!video && !video.paused && !video.ended; },
-    // 视频源是什么类型：原生侧据此判断能不能取到音轨
     sourceKind() {
       if (!video) return '';
       const raw = video.currentSrc || video.src || '';
@@ -453,9 +560,9 @@
       wantShowing = !!on;
       applyMode();
     },
-    // 2.8：页面内收音的开关
     tapStart,
     tapStop,
+    tapDiag,
     tapState() { return tapOn ? 'running' : (tapStarting ? 'starting' : 'stopped'); },
     hint
   };

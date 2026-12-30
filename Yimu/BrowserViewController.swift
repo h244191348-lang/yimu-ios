@@ -1,10 +1,11 @@
 // 译幕 App 的浏览器：像 WatchTranslate 那样，在原网页的视频上叠加翻译字幕。
 //
 // 两条取音轨的路子：
-//   A 页面内收音（2.8 起的主路）：页面里的 video 正在播，用 Web Audio 把正在播的
-//     音频取出来交回原生。不用下载视频文件，防盗链/403/blob 全绕开。
-//   B 原生拉流（兜底）：直接用 AVURLAsset 去读视频直链的音轨。
-//     只在页面内收音起不来时用，普通 MP4 直链的站也能走通。
+//   A 页面内收音（主路）：页面里的 video 正在播，用 Web Audio 把正在播的
+//     音频取出来交回原生。2.9 起绝不碰正在播的那个元素（跨域数据一接上去，
+//     WebKit 就把它静音），改用「影子 video」，正片的声音不受任何影响。
+//   B 原生下载（兜底）：用 URLSession 把视频文件拉下来自己解码音轨。
+//     防盗链的站只能这样，而且能拿到确切的 HTTP 状态码，好排查。
 import UIKit
 import WebKit
 
@@ -36,9 +37,15 @@ final class BrowserViewController: UIViewController {
     private var tapQueue: [(pcm: Data, time: Double)] = []
     private var tapBusy = false
     private var tapSent = 0
+    private var tapGotSound = false
     private var tapLastSound = Date()
     private var tapWait: CheckedContinuation<String, Never>?
     private var tapPendingState: String?
+    private var tapCors: [String: Any] = [:]
+    private var tapRoute = ""
+    private var tapDiag: [String: Any] = [:]
+    private var downloadBytes: Int64 = 0
+    private var downloadSegments = 0
 
     init() {
         let config = WKWebViewConfiguration()
@@ -167,23 +174,33 @@ final class BrowserViewController: UIViewController {
 
     private func run() async {
         cues = []
+        tapSent = 0
+        tapGotSound = false
+        downloadBytes = 0
+        downloadSegments = 0
+
         // 主路：页面内收音
         let mode = await startTap()
         if mode == "running" {
             tapMode = true
             statusLabel.text = "页面内收音已开，等第一段声音…"
-            await tapWatch()
-            return
+            let ok = await waitForFirstSound(seconds: 12)
+            if ok {
+                await tapWatch()
+                return
+            }
+            stopTap()
+            statusLabel.text = "页面内收音没取到声音，改用原生下载…"
+            Diagnostics.send(["stage": "tap-timeout", "diag": tapDiag, "cors": tapCors])
+        } else {
+            tapMode = false
         }
-        tapMode = false
-        // 兜底：原生拉流
-        await runNative()
+        // 兜底：原生下载 + 自己解码
+        await runDownload()
     }
 
     // MARK: - 主路：页面内收音
 
-    /// 让页面把正在播的声音交回来。
-    /// 返回 "running" / "failed" / "no-video" / "not-supported"
     private func startTap() async -> String {
         tapPendingState = nil
         let script = "(function(){try{return (window.__yimu&&window.__yimu.tapStart())||'missing';}catch(e){return 'error';}})()"
@@ -192,7 +209,7 @@ final class BrowserViewController: UIViewController {
         if now == "running" { return "running" }
         if now == "no-video" { return "no-video" }
         if now == "not-supported" { return "not-supported" }
-        var state = await awaitTapState(seconds: 6)
+        var state = await awaitTapState(seconds: 8)
         if state == "running" { return "running" }
         if state == "failed" {
             // 多半是浏览器要一个用户手势才让收音启动：让用户在页面上碰一下
@@ -229,14 +246,25 @@ final class BrowserViewController: UIViewController {
         }
     }
 
-    func receiveTapState(_ state: String, why: String, text: String) {
-        NSLog("[Yimu] tap state=%@ why=%@ text=%@", state, why, text)
+    func receiveTapState(_ state: String, why: String, text: String, cors: [String: Any]?, mode: String) {
+        NSLog("[Yimu] tap state=%@ why=%@ text=%@ mode=%@", state, why, text, mode)
+        if let cors { tapCors = cors }
+        if !mode.isEmpty { tapRoute = mode }
+        if state == "running" {
+            Diagnostics.send(["stage": "tap-running", "mode": tapRoute, "cors": tapCors, "text": text])
+        }
         if let waiter = tapWait {
             tapWait = nil
             waiter.resume(returning: state)
         } else {
             tapPendingState = state
         }
+    }
+
+    func receiveProbe(cors: [String: Any]?, mode: String, mediaURL: String) {
+        if let cors { tapCors = cors }
+        tapRoute = mode
+        Diagnostics.send(["stage": "probe", "cors": tapCors, "mode": mode, "mediaURL": mediaURL])
     }
 
     /// 页面里拖了进度条：旧的音频和画面对不上，丢掉重来
@@ -251,8 +279,8 @@ final class BrowserViewController: UIViewController {
     /// 页面交来一小段音频（16 kHz 单声道 Int16）
     func receivePCM(_ pcm: Data, at time: Double) {
         tapLastSound = Date()
+        tapGotSound = true
         tapQueue.append((pcm, time))
-        // 落后太多就丢最老的，宁可少翻几句也别字幕越落越远
         while tapQueue.count > 3 { tapQueue.removeFirst() }
         pumpTap()
     }
@@ -285,8 +313,19 @@ final class BrowserViewController: UIViewController {
         }
     }
 
+    /// 12 秒内有没有真的收到声音
+    private func waitForFirstSound(seconds: Double) async -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            if tapGotSound { return true }
+            try? await Task.sleep(nanoseconds: 300_000_000)
+        }
+        return tapGotSound
+    }
+
     /// 收音开着的时候，盯一下有没有声音、有没有换视频
     private func tapWatch() async {
+        var lastDiag = Date()
         while !Task.isCancelled && translating {
             try? await Task.sleep(nanoseconds: 700_000_000)
             guard !Task.isCancelled else { return }
@@ -295,82 +334,126 @@ final class BrowserViewController: UIViewController {
             } else if tapSent > 0 {
                 statusLabel.text = "页面内收音中 · 已翻译 \(tapSent) 段"
             }
+            // 每 5 秒把页面里的现场状态推回笔记本，出问题我自己就能看到
+            if Date().timeIntervalSince(lastDiag) > 5 {
+                lastDiag = Date()
+                if let diag = await pageDiag() {
+                    tapDiag = diag
+                    Diagnostics.send(["stage": "tap-diag", "diag": diag, "sent": tapSent])
+                }
+            }
         }
     }
 
-    // MARK: - 兜底：原生拉流
+    private func pageDiag() async -> [String: Any]? {
+        let script = "window.__yimu && window.__yimu.tapDiag ? window.__yimu.tapDiag() : null"
+        guard let value = try? await webView.evaluateJavaScript(script),
+              let object = value as? [String: Any] else { return nil }
+        return object
+    }
 
-    private func runNative() async {
-        guard var info = await videoInfo() else {
+    // MARK: - 兜底：原生下载 + 自己解码
+
+    private func runDownload() async {
+        guard let info = await videoInfo() else {
             statusLabel.text = "没找到能翻译的视频：先在页面上把正片播起来，再点「译幕」"
             translating = false
             return
         }
-        preparedUntil = info.time
-        // blob: / 页面内嵌流（MSE）原生侧读不到，只能换路子
         if let scheme = info.url.scheme, scheme != "https" && scheme != "http" {
-            statusLabel.text = "这个站的视频是 \(info.kind)（\(scheme): 页面内嵌流），原生侧取不到音轨\n换普通 MP4 直链的站，或改走 Hearvia 那条路（听系统声音，不挑源）"
+            statusLabel.text = "这个站的视频是 \(info.kind)（页面内嵌流），原生侧下不到音轨\n换个普通 MP4 直链的站，或改走 Hearvia 那条路"
             translating = false
             return
         }
         let cookies = await pageCookies()
         let identity = await pageIdentity()
-        var note = "正在预读音轨…"
-        if !info.kind.isEmpty { note += "（\(info.kind)）" }
-        if !info.playing { note += "，视频现在是暂停的" }
-        statusLabel.text = note
-        var lastCheck = Date()
-        var currentURL = info.url.absoluteString
-        while !Task.isCancelled {
-            let now = await currentTime()
-            // 换页面了：字幕重置，从新位置重新预读
-            if Date().timeIntervalSince(lastCheck) > 2 {
-                lastCheck = Date()
-                if let url = await currentVideoURL(), url != currentURL {
-                    currentURL = url
-                    if let parsed = URL(string: url) { info.url = parsed }
-                    cues = []
-                    preparedUntil = now
-                    await pushCues()
+        let cookieHeader = cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+        let base = info.time
+        statusLabel.text = "正在下载视频文件…（防盗链的站只能这样）"
+        Diagnostics.send(["stage": "download-start",
+                          "mediaURL": info.url.absoluteString,
+                          "pageURL": identity.referer,
+                          "ua": identity.userAgent,
+                          "cookies": cookieHeader,
+                          "kind": info.kind])
+
+        let dir = FileManager.default.temporaryDirectory
+        let target = dir.appendingPathComponent("yimu-stream-\(Int(Date().timeIntervalSince1970)).mp4")
+        FileManager.default.createFile(atPath: target.path, contents: nil)
+        let chunk: Int64 = 2 * 1024 * 1024
+        var downloaded: Int64 = 0
+        var lastSent: Double = -1
+        var wholeFile = false
+
+        do {
+            while !Task.isCancelled {
+                let result: MediaDownloader.FetchResult
+                if wholeFile {
+                    result = try await MediaDownloader.fetch(url: info.url, cookies: cookies,
+                                                            referer: identity.referer,
+                                                            userAgent: identity.userAgent,
+                                                            range: nil)
+                } else {
+                    result = try await MediaDownloader.fetch(url: info.url, cookies: cookies,
+                                                            referer: identity.referer,
+                                                            userAgent: identity.userAgent,
+                                                            range: downloaded...(downloaded + chunk - 1))
                 }
-            }
-            if now + 30 > preparedUntil {
-                let from = preparedUntil
-                let end = info.duration > 0 ? min(info.duration, from + AudioExtractor.blockSeconds) : from + AudioExtractor.blockSeconds
-                if end - from >= 1 {
-                    preparedUntil = end
-                    var stage = "取音轨"
-                    do {
-                        let segments = try await AudioExtractor.segments(url: info.url, from: from, seconds: end - from, cookies: cookies, referer: identity.referer, userAgent: identity.userAgent)
-                        stage = "送台式机"
-                        for segment in segments {
-                            if Task.isCancelled { return }
-                            let result = try await DesktopClient.shared.speech(pcm: segment.pcm, lang: language)
-                            if result.zh.isEmpty { continue }
-                            cues.append(Caption(start: segment.start, end: segment.end, zh: result.zh, src: result.source))
-                            await pushCues()
+                if result.data.isEmpty { break }
+                let handle = try FileHandle(forWritingTo: target)
+                handle.seekToEndOfFile()
+                handle.write(result.data)
+                try handle.close()
+                downloaded += Int64(result.data.count)
+                downloadBytes = downloaded
+                Diagnostics.send(["stage": "download-chunk",
+                                  "status": result.status,
+                                  "bytes": result.data.count,
+                                  "total": result.totalLength ?? -1,
+                                  "contentRange": result.headers.first { $0.key.lowercased() == "content-range" }?.value ?? "",
+                                  "downloaded": downloaded])
+
+                let from = max(0, lastSent)
+                let segments: [AudioSegment]
+                do {
+                    segments = try await MediaDownloader.decodeAudio(file: target, from: from, seconds: 120)
+                } catch {
+                    // moov（索引）多半在文件末尾，前面的片段解不出来 -> 整份拉下来
+                    if !wholeFile {
+                        wholeFile = true
+                        downloaded = 0
+                        if let h = try? FileHandle(forWritingTo: target) {
+                            try? h.truncateFile(atOffset: 0)
                         }
-                        statusLabel.text = "前方可用 \(Int(max(0, preparedUntil - now))) 秒"
-                    } catch {
-                        // 取消是用户自己按了停止，不该当成错误显示出来
-                        if Task.isCancelled || isCancellation(error) { break }
-                        let detail = describe(error)
-                        if stage == "取音轨" {
-                            statusLabel.text = "取音轨失败：\(detail)\n源=\(info.kind) \(info.url.absoluteString)\nHLS／加密／防盗链的站 App 读不到音轨，换普通 MP4 直链，或改走 Hearvia 那条路"
-                        } else {
-                            statusLabel.text = "\(stage)失败：\(detail)"
-                        }
-                        NSLog("[Yimu] stage=%@ error=%@ domain=%@ code=%d url=%@ kind=%@",
-                              stage, String(describing: error),
-                              (error as NSError).domain, (error as NSError).code,
-                              info.url.absoluteString, info.kind)
-                        try? await Task.sleep(nanoseconds: 2_000_000_000)
+                        statusLabel.text = "文件头里没有索引，整份下载中…"
+                        continue
                     }
+                    throw error
                 }
+                for segment in segments {
+                    if Task.isCancelled { return }
+                    let translated = try await DesktopClient.shared.speech(pcm: segment.pcm, lang: language)
+                    if translated.zh.isEmpty { continue }
+                    lastSent = segment.end
+                    cues.append(Caption(start: base + segment.start, end: base + segment.end,
+                                        zh: translated.zh, src: translated.source))
+                    downloadSegments += 1
+                    await pushCues()
+                    statusLabel.text = "下载 \(Int(downloaded / 1024)) KB · 已翻译 \(downloadSegments) 段"
+                }
+                if result.data.count < chunk && !wholeFile { break }
+                try? await Task.sleep(nanoseconds: 500_000_000)
             }
-            try? await Task.sleep(nanoseconds: 400_000_000)
+        } catch {
+            if Task.isCancelled || isCancellation(error) { return }
+            let detail = describe(error)
+            statusLabel.text = "取音轨失败：\(detail)\n源=\(info.kind) \(info.url.absoluteString)"
+            Diagnostics.send(["stage": "download-error", "error": detail,
+                              "mediaURL": info.url.absoluteString, "downloaded": downloaded])
         }
     }
+
+    // MARK: - 页面信息
 
     private func videoInfo() async -> (url: URL, time: Double, duration: Double, kind: String, playing: Bool)? {
         let script = "(function(){var v=window.__yimu;if(!v||!v.attach())return null;var u=v.videoURL();if(!u)return null;return {url:u,time:v.currentTime(),duration:v.duration(),kind:(v.sourceKind?v.sourceKind():''),playing:(v.playing?v.playing():false)};})()"
@@ -385,7 +468,6 @@ final class BrowserViewController: UIViewController {
         return (url, time, duration, kind, playing)
     }
 
-    /// 页面里已有的 Cookie：有些站的音轨要带登录态才给。
     private func pageCookies() async -> [HTTPCookie] {
         await withCheckedContinuation { continuation in
             webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
@@ -394,7 +476,6 @@ final class BrowserViewController: UIViewController {
         }
     }
 
-    /// 页面自己的 UA 和地址：取音轨时原样带给媒体请求（防盗链站大多要 Referer）。
     private func pageIdentity() async -> (referer: String, userAgent: String) {
         let script = "(function(){var v=window.__yimu;if(!v)return null;return {ua:v.userAgent?v.userAgent():'',ref:v.pageURL?v.pageURL():''};})()"
         guard let value = try? await webView.evaluateJavaScript(script),
@@ -410,11 +491,13 @@ final class BrowserViewController: UIViewController {
     }
 
     /// 把错误翻成一句用户看得懂、知道下一步该干什么的话。
-    /// 末尾带 domain/code，因为「操作已停止」这种系统文案说不清到底是谁取消的。
     private func describe(_ error: Error) -> String {
         let ns = error as NSError
         let tail = "（\(ns.domain) \(ns.code)）"
         if error is CancellationError { return "已停止 \(tail)" }
+        if let media = error as? MediaError {
+            return (media.errorDescription ?? "媒体下载失败") + tail
+        }
         if let desktop = error as? DesktopError {
             if case let .http(code, _) = desktop {
                 switch code {
@@ -446,13 +529,6 @@ final class BrowserViewController: UIViewController {
         guard let value = try? await webView.evaluateJavaScript(script),
               let number = value as? NSNumber else { return 0 }
         return number.doubleValue
-    }
-
-    private func currentVideoURL() async -> String? {
-        let script = "window.__yimu ? (window.__yimu.videoURL() || '') : ''"
-        guard let value = try? await webView.evaluateJavaScript(script),
-              let text = value as? String, !text.isEmpty else { return nil }
-        return text
     }
 
     private func pushCues() async {
@@ -508,21 +584,17 @@ final class BrowserViewController: UIViewController {
                 } else {
                     lines.append("页面里没找到能翻译的视频")
                 }
-                let tapState = await self.tapState()
-                lines.append("页面内收音：\(tapState)")
+                if let diag = await self.pageDiag() {
+                    lines.append("收音：\(diag["mode"] ?? "?") 帧数=\(diag["frames"] ?? 0) 上下文=\(diag["ctxState"] ?? "?")")
+                }
                 let text = lines.joined(separator: "  |  ")
                 self.statusLabel.text = text
                 NSLog("[Yimu] diag: %@", text)
+                Diagnostics.send(["stage": "manual-diag", "diag": self.tapDiag, "text": text])
             }
         })
         alert.addAction(UIAlertAction(title: "取消", style: .cancel))
         present(alert, animated: true)
-    }
-
-    private func tapState() async -> String {
-        let script = "window.__yimu ? window.__yimu.tapState() : 'missing'"
-        let value = (try? await webView.evaluateJavaScript(script)) as? String ?? "missing"
-        return value
     }
 
     private func savePairing(from alert: UIAlertController) {

@@ -1,10 +1,13 @@
-// 页面内收音的桥 —— 2.8 新增。
+// 页面内收音的桥 —— 2.8 起新增，2.9 扩展。
 //
 // 做法和 WatchTranslate 一样：视频本来就在这个页面上播着，
 // 用 Web Audio 把「正在播的音频」取出来，一小段一小段交回原生，
 // 原生送去台式机识别翻译，再把字幕推回页面。
 //
-// 好处是不用下载视频文件：防盗链、403、blob/HLS 这些坑全都绕开了。
+// 2.9 的关键改动：绝不把正在播的那个 video 接进 Web Audio。
+// 跨域数据在 WebKit 里会被判成污染，接上去元素就被静音
+// （用户实测：本来有声音，点完翻译就没声音了），
+// 所以改成另开一个「影子 video」，正片的声音一根汗毛都不动。
 import Foundation
 import WebKit
 
@@ -30,8 +33,17 @@ final class TapBridge: NSObject, WKScriptMessageHandler {
             let state = body["state"] as? String ?? ""
             let why = body["why"] as? String ?? ""
             let text = body["text"] as? String ?? ""
+            let extra = body["cors"] as? [String: Any]
+            let mode = body["mode"] as? String ?? ""
             DispatchQueue.main.async { [weak self] in
-                self?.owner?.receiveTapState(state, why: why, text: text)
+                self?.owner?.receiveTapState(state, why: why, text: text, cors: extra, mode: mode)
+            }
+        case "probe":
+            let cors = body["cors"] as? [String: Any]
+            let mode = body["mode"] as? String ?? ""
+            let mediaURL = body["mediaURL"] as? String ?? ""
+            DispatchQueue.main.async { [weak self] in
+                self?.owner?.receiveProbe(cors: cors, mode: mode, mediaURL: mediaURL)
             }
         case "reset":
             DispatchQueue.main.async { [weak self] in

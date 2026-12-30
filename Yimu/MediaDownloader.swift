@@ -1,0 +1,129 @@
+// 原生侧把视频文件拉下来再解码音轨（页面内收音用不了时的兜底）。
+//
+// 为什么不用 AVURLAsset 直接读远端地址：
+//   1. 防盗链的站要求 Referer / 浏览器 UA / Cookie，AVURLAsset 那套私有键不好排查；
+//   2. 出了错只会给一个 -11838「操作已停止」，看不出到底 403 还是超时。
+// 用 URLSession 自己发请求，状态码、响应头、每个字节都能拿到，出了问题看得见。
+import AVFoundation
+import Foundation
+
+enum MediaError: LocalizedError {
+    case http(Int, String)
+    case noAudioTrack
+    case empty
+
+    var errorDescription: String? {
+        switch self {
+        case .http(let code, let text): return "媒体服务器回了 \(code)：\(text)"
+        case .noAudioTrack: return "下下来的文件里没有音轨（可能 moov 在文件末尾）"
+        case .empty: return "媒体服务器没给内容"
+        }
+    }
+}
+
+enum MediaDownloader {
+
+    struct FetchResult {
+        let data: Data
+        let status: Int
+        let headers: [String: String]
+        let totalLength: Int64?
+    }
+
+    /// 拉一段媒体。range 给 nil 就是整份下载。
+    static func fetch(url: URL,
+                      cookies: [HTTPCookie],
+                      referer: String,
+                      userAgent: String,
+                      range: ClosedRange<Int64>? = nil) async throws -> FetchResult {
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 30
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        if !userAgent.isEmpty { request.setValue(userAgent, forHTTPHeaderField: "User-Agent") }
+        if !referer.isEmpty { request.setValue(referer, forHTTPHeaderField: "Referer") }
+        // 不发 Origin：很多 CDN（BunnyCDN 就是）见到 Origin 就 403
+        if let range {
+            request.setValue("bytes=\(range.lowerBound)-\(range.upperBound)", forHTTPHeaderField: "Range")
+        }
+        // Cookie 只带媒体域名自己的
+        let host = url.host ?? ""
+        let mine = cookies.filter { $0.domain.contains(host) || host.contains($0.domain.trimmingCharacters(in: CharacterSet(charactersIn: "."))) }
+        if !mine.isEmpty {
+            request.setValue(mine.map { "\($0.name)=\($0.value)" }.joined(separator: "; "), forHTTPHeaderField: "Cookie")
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 120
+        config.waitsForConnectivity = false
+        let session = URLSession(configuration: config)
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw MediaError.empty }
+        var headers: [String: String] = [:]
+        for (k, v) in http.allHeaderFields {
+            headers["\(k)"] = "\(v)"
+        }
+        var total: Int64? = nil
+        if let cr = headers.first(where: { $0.key.lowercased() == "content-range" })?.value {
+            // bytes 0-2097151/12345678
+            if let slash = cr.lastIndex(of: "/") {
+                total = Int64(cr[cr.index(after: slash)...])
+            }
+        }
+        if http.statusCode < 200 || http.statusCode >= 300 {
+            let snippet = String(data: data.prefix(200), encoding: .utf8) ?? ""
+            throw MediaError.http(http.statusCode, snippet.replacingOccurrences(of: "\n", with: " "))
+        }
+        return FetchResult(data: data, status: http.statusCode, headers: headers, totalLength: total)
+    }
+
+    /// 把下到的字节写成一个临时文件
+    static func writeTemp(_ data: Data, name: String = "yimu-media") throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+        let url = dir.appendingPathComponent("\(name)-\(Int(Date().timeIntervalSince1970)).mp4")
+        try data.write(to: url, options: .atomic)
+        return url
+    }
+
+    /// 从文件里读出音轨，切成能送去识别的小段
+    static func decodeAudio(file: URL, from start: Double = 0, seconds: Double = 0) async throws -> [AudioSegment] {
+        let asset = AVURLAsset(url: file)
+        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        guard let track = tracks.first else { throw MediaError.noAudioTrack }
+        let reader = try AVAssetReader(asset: asset)
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsNonInterleaved: false,
+            AVSampleRateKey: AudioExtractor.sampleRate,
+            AVNumberOfChannelsKey: 1
+        ]
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
+        output.alwaysCopiesSampleData = true
+        guard reader.canAdd(output) else { throw MediaError.noAudioTrack }
+        reader.add(output)
+        if seconds > 0 {
+            reader.timeRange = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 600),
+                                           duration: CMTime(seconds: seconds, preferredTimescale: 600))
+        }
+        guard reader.startReading() else { throw reader.error ?? MediaError.noAudioTrack }
+        var pcm = Data()
+        while reader.status == .reading, let buffer = output.copyNextSampleBuffer() {
+            if Task.isCancelled { reader.cancelReading(); return [] }
+            guard let block = CMSampleBufferGetDataBuffer(buffer) else { continue }
+            let length = CMBlockBufferGetDataLength(block)
+            guard length > 0 else { continue }
+            var chunk = Data(count: length)
+            let copied = chunk.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) -> Bool in
+                guard let dst = raw.baseAddress else { return false }
+                return CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length, destination: dst) == 0
+            }
+            guard copied else { continue }
+            pcm.append(chunk)
+        }
+        if reader.status == .failed { throw reader.error ?? MediaError.noAudioTrack }
+        return AudioExtractor.segment(pcm: pcm, start: start)
+    }
+}
