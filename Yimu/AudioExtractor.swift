@@ -2,6 +2,7 @@
 // 用 AVAssetReader 直接读成 16 kHz 单声道 Int16（系统帮我们重采样），
 // 再按声音停顿断句，每段 1.2~8 秒，正好是台式机接口允许的长度。
 import AVFoundation
+import Foundation
 
 struct AudioSegment {
     let start: Double
@@ -78,7 +79,7 @@ enum AudioExtractor {
         guard samples >= frameSize else { return [] }
         var values = [Int16](repeating: 0, count: samples)
         pcm.withUnsafeBytes { raw in
-            values = Array(raw.bindMemory(to: Int16.self))
+            values = Array(raw.bindMemory(to: Int16.self, count: samples))
         }
         let frameCount = samples / frameSize
         var energy = [Double](repeating: 0, count: frameCount)

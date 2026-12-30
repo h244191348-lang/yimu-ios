@@ -18,10 +18,20 @@ concurrency:
 
 jobs:
   build:
-    name: 编译未签名 ipa
-    # macos-14 已于 2026-11-02 退役，不要用。
-    runs-on: macos-15
-    timeout-minutes: 30
+    name: 编译 ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      # 2026-11 起 GitHub 的 macOS runner 严重缺货，一个池子可能排队十几分钟。
+      # 这四个标签分属不同机器池，谁先腾出空位就谁先跑，谁先跑完谁先出 ipa。
+      # 注意：macos-14 已于 2026-11-02 退役，不要用。
+      matrix:
+        os:
+          - macos-15
+          - macos-15-intel
+          - macos-26
+          - macos-26-intel
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
 
     steps:
       - name: 取出代码
@@ -29,36 +39,55 @@ jobs:
 
       - name: 选一个能编 iOS 16 的 Xcode
         run: |
-          # 列出镜像里有哪些 Xcode，再挑。
-          # 注意：GitHub 的 macos-15 镜像现在装的是 Xcode 26.x，
-          # 它最低支持 iOS 26 SDK，但仍能编 iOS 16 部署目标的应用。
           ls -d /Applications/Xcode*.app 2>/dev/null || true
-          # 优先 26.x（Apple 2026-04-28 起要求 Xcode 26+），没有再退回其它版本
-          XCODE=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
-          if [ -z "$XCODE" ]; then
-            XCODE=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
-          fi
+          XCODE=""
+          for pat in '/Applications/Xcode_26*.app' '/Applications/Xcode_16*.app' '/Applications/Xcode*.app'; do
+            if [ -z "$XCODE" ]; then
+              XCODE=$(ls -d $pat 2>/dev/null | sort -V | tail -1)
+            fi
+          done
           if [ -z "$XCODE" ]; then
             echo "镜像里没找到 Xcode"; exit 1
           fi
           echo "选用: $XCODE"
           sudo xcode-select -s "$XCODE"
           xcodebuild -version
-          xcodebuild -showsdks | grep -i ios
+          xcodebuild -showsdks | grep -i ios || true
 
       - name: 装 XcodeGen
         run: |
-          brew install xcodegen
-          xcodegen --version
+          set -e
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          export HOMEBREW_NO_INSTALL_CLEANUP=1
+          if brew install xcodegen; then
+            xcodegen --version
+          else
+            echo "brew 没装上，改用官方发布包"
+            mkdir -p xg
+            cd xg
+            curl -fsSL -o xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+            unzip -o -q xcodegen.zip
+            SRC=""
+            for f in bin/xcodegen xcodegen; do
+              if [ -f "$f" ]; then SRC="$f"; break; fi
+            done
+            if [ -z "$SRC" ]; then SRC=$(find . -type f -name xcodegen | head -1); fi
+            if [ -z "$SRC" ]; then echo "发布包里没找到 xcodegen 可执行文件"; exit 1; fi
+            sudo cp "$SRC" /usr/local/bin/xcodegen
+            sudo chmod +x /usr/local/bin/xcodegen
+            xcodegen --version
+          fi
 
       - name: 生成 Xcode 工程
         run: |
-          xcodegen generate
+          set -o pipefail
+          xcodegen generate 2>&1 | tee project.log
           ls -la
+          echo '--- 工程里的 target 与 scheme ---'
+          xcodebuild -list -project Yimu.xcodeproj
 
       - name: 编译（不签名）
-        # 2026-11 起 GitHub 的 macOS runner 严重缺货，排队久了会被自动取消。
-        # 这里对"排队被取消"重试 3 次；真正的编译错误会立刻失败，不会浪费重试。
+        # 对"排队被取消""临时抖动"重试 3 次；真正的编译错误会立刻失败，不浪费重试。
         run: |
           set -o pipefail
           for i in 1 2 3; do
@@ -96,21 +125,22 @@ jobs:
           cp -R "$APP" Payload/
           # 未签名包里不能留签名残留，否则侧载工具会报错
           rm -rf Payload/Yimu.app/_CodeSignature Payload/Yimu.app/embedded.mobileprovision 2>/dev/null || true
-          zip -qry Yimu-unsigned.ipa Payload
-          ls -la Yimu-unsigned.ipa
+          zip -qry "Yimu-unsigned-${{ matrix.os }}.ipa" Payload
+          ls -la *.ipa
 
       - name: 校验 ipa 结构
         # 结构错了侧载工具会直接拒装，在这里先自查
         run: |
           set -e
+          IPA=$(ls *.ipa | head -1)
           echo "--- ipa 内容 ---"
-          unzip -l Yimu-unsigned.ipa | head -20
+          unzip -l "$IPA" | head -20
           echo "--- 关键文件检查 ---"
-          unzip -l Yimu-unsigned.ipa | grep -q "Payload/Yimu.app/Yimu" || { echo "缺少主程序 Yimu"; exit 1; }
-          unzip -l Yimu-unsigned.ipa | grep -q "Payload/Yimu.app/Info.plist" || { echo "缺少 Info.plist"; exit 1; }
+          unzip -l "$IPA" | grep -q "Payload/Yimu.app/Yimu" || { echo "缺少主程序 Yimu"; exit 1; }
+          unzip -l "$IPA" | grep -q "Payload/Yimu.app/Info.plist" || { echo "缺少 Info.plist"; exit 1; }
           # 注入脚本可能被放在 bundle 根目录或子目录，宽松匹配
-          unzip -l Yimu-unsigned.ipa | grep -q "yimu-overlay.js" || { echo "缺少注入脚本 yimu-overlay.js"; exit 1; }
-          if unzip -l Yimu-unsigned.ipa | grep -q "_CodeSignature"; then
+          unzip -l "$IPA" | grep -q "yimu-overlay.js" || { echo "缺少注入脚本 yimu-overlay.js"; exit 1; }
+          if unzip -l "$IPA" | grep -q "_CodeSignature"; then
             echo "还有签名残留，应清掉"; exit 1
           fi
           echo "结构校验通过"
@@ -118,13 +148,16 @@ jobs:
       - name: 上传 ipa
         uses: actions/upload-artifact@v4
         with:
-          name: Yimu-unsigned-ipa
-          path: Yimu-unsigned.ipa
+          name: Yimu-unsigned-ipa-${{ matrix.os }}
+          path: Yimu-unsigned-*.ipa
           if-no-files-found: error
 
       - name: 上传编译日志（失败时好排查）
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: build-log
-          path: build.log
+          name: build-log-${{ matrix.os }}
+          path: |
+            build.log
+            project.log
+          if-no-files-found: ignore

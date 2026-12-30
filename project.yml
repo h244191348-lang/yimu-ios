@@ -33,3 +33,14 @@ targets:
         CODE_SIGN_STYLE: Automatic
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ENABLE_USER_SCRIPT_SANDBOXING: NO
+
+# 显式写出 scheme，别依赖 XcodeGen 的自动生成
+schemes:
+  Yimu:
+    build:
+      targets:
+        Yimu: all
+    run:
+      config: Release
+    archive:
+      config: Release
