@@ -1,0 +1,117 @@
+name: 构建未签名 ipa
+
+# 在 GitHub 的 macOS 云机器上编译，产出未签名 ipa。
+# 公开仓库的 macOS runner 免费，不消耗额度。
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'Yimu/**'
+      - 'project.yml'
+      - '.github/workflows/build-unsigned-ipa.yml'
+
+jobs:
+  build:
+    name: 编译未签名 ipa
+    # macos-14 已于 2026-11-02 退役，不要用。
+    # macos-15 在役；macos-26(macos-latest) 是新镜像，起步更慢。
+    runs-on: macos-15
+    timeout-minutes: 30
+
+    steps:
+      - name: 取出代码
+        uses: actions/checkout@v4
+
+      - name: 选一个能编 iOS 16 的 Xcode
+        run: |
+          # 列出镜像里有哪些 Xcode，再挑。
+          # 注意：GitHub 的 macos-15 镜像现在装的是 Xcode 26.x，
+          # 它最低支持 iOS 26 SDK，但仍能编 iOS 16 部署目标的应用。
+          ls -d /Applications/Xcode*.app 2>/dev/null || true
+          # 优先 26.x（Apple 2026-04-28 起要求 Xcode 26+），没有再退回其它版本
+          XCODE=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
+          if [ -z "$XCODE" ]; then
+            XCODE=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
+          fi
+          if [ -z "$XCODE" ]; then
+            echo "镜像里没找到 Xcode"; exit 1
+          fi
+          echo "选用: $XCODE"
+          sudo xcode-select -s "$XCODE"
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i ios
+
+      - name: 装 XcodeGen
+        run: |
+          brew install xcodegen
+          xcodegen --version
+
+      - name: 生成 Xcode 工程
+        run: |
+          xcodegen generate
+          ls -la
+
+      - name: 编译（不签名）
+        # CODE_SIGNING_ALLOWED=NO：编译出真机可用的 .app，但不带签名，
+        # 后面用你自己的免费 Apple ID 在电脑上签（Sideloadly / iPASide 那套）。
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project Yimu.xcodeproj \
+            -scheme Yimu \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build | tee build.log
+
+      - name: 打包成 ipa
+        # 未签名 ipa 的结构必须是：Payload/Yimu.app
+        run: |
+          set -e
+          APP=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -1)
+          if [ -z "$APP" ]; then
+            echo "没找到 .app，编译可能没成功"; exit 1
+          fi
+          echo "找到: $APP"
+          rm -rf Payload
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          # 未签名包里不能留签名残留，否则侧载工具会报错
+          rm -rf Payload/Yimu.app/_CodeSignature Payload/Yimu.app/embedded.mobileprovision 2>/dev/null || true
+          zip -qry Yimu-unsigned.ipa Payload
+          ls -la Yimu-unsigned.ipa
+
+      - name: 校验 ipa 结构
+        # 结构错了侧载工具会直接拒装，在这里先自查
+        run: |
+          set -e
+          echo "--- ipa 内容 ---"
+          unzip -l Yimu-unsigned.ipa | head -20
+          echo "--- 关键文件检查 ---"
+          unzip -l Yimu-unsigned.ipa | grep -q "Payload/Yimu.app/Yimu" || { echo "缺少主程序 Yimu"; exit 1; }
+          unzip -l Yimu-unsigned.ipa | grep -q "Payload/Yimu.app/Info.plist" || { echo "缺少 Info.plist"; exit 1; }
+          # 注入脚本可能被放在 bundle 根目录或子目录，宽松匹配
+          unzip -l Yimu-unsigned.ipa | grep -q "yimu-overlay.js" || { echo "缺少注入脚本 yimu-overlay.js"; exit 1; }
+          if unzip -l Yimu-unsigned.ipa | grep -q "_CodeSignature"; then
+            echo "还有签名残留，应清掉"; exit 1
+          fi
+          echo "结构校验通过"
+
+      - name: 上传 ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: Yimu-unsigned-ipa
+          path: Yimu-unsigned.ipa
+          if-no-files-found: error
+
+      - name: 上传编译日志（失败时好排查）
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log

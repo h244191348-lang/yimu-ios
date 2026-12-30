@@ -1,0 +1,35 @@
+name: Yimu
+options:
+  bundleIdPrefix: com.localsub
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+  groupSortPosition: top
+
+targets:
+  Yimu:
+    type: application
+    platform: iOS
+    sources:
+      - path: Yimu
+        excludes:
+          - "Info.plist"
+          - "yimu-overlay.js"
+      # .js 默认可能被当成普通文件，显式声明进 Resources，
+      # 否则 Bundle.main.url(forResource:"yimu-overlay") 取不到，字幕会静默失效
+      - path: Yimu/yimu-overlay.js
+        buildPhase: resources
+    info:
+      path: Yimu/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.localsub.yimu
+        PRODUCT_NAME: Yimu
+        MARKETING_VERSION: "2.4"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_STYLE: Automatic
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ENABLE_USER_SCRIPT_SANDBOXING: NO

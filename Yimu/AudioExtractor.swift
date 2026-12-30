@@ -1,0 +1,195 @@
+// 从远程视频里读音频并切成小段。
+// 用 AVAssetReader 直接读成 16 kHz 单声道 Int16（系统帮我们重采样），
+// 再按声音停顿断句，每段 1.2~8 秒，正好是台式机接口允许的长度。
+import AVFoundation
+
+struct AudioSegment {
+    let start: Double
+    let end: Double
+    let pcm: Data
+}
+
+enum AudioError: LocalizedError {
+    case noAudio
+    case readerFailed
+
+    var errorDescription: String? {
+        switch self {
+        case .noAudio: return "这个视频没有可读的音轨"
+        case .readerFailed: return "读不出音轨，换一个视频试试"
+        }
+    }
+}
+
+enum AudioExtractor {
+    static let sampleRate: Double = 16000
+    static let blockSeconds: Double = 12
+    static let minSegment: Double = 1.2
+    static let maxSegment: Double = 8.0
+    private static let frameSize = 320          // 20 ms
+    private static let frameSeconds = 0.02
+
+    /// 读 [start, start+seconds) 这一段音频，切成若干可送去识别的小段。
+    static func segments(url: URL, from start: Double, seconds: Double) async throws -> [AudioSegment] {
+        let asset = AVURLAsset(url: url)
+        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        guard let track = tracks.first else { throw AudioError.noAudio }
+        let reader = try AVAssetReader(asset: asset)
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsNonInterleaved: false,
+            AVSampleRateKey: sampleRate,
+            AVNumberOfChannelsKey: 1
+        ]
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
+        output.alwaysCopiesSampleData = true
+        guard reader.canAdd(output) else { throw AudioError.readerFailed }
+        reader.add(output)
+        reader.timeRange = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 600),
+                                       duration: CMTime(seconds: seconds, preferredTimescale: 600))
+        guard reader.startReading() else { throw reader.error ?? AudioError.readerFailed }
+
+        var pcm = Data()
+        pcm.reserveCapacity(Int(seconds * sampleRate) * 2)
+        while reader.status == .reading, let buffer = output.copyNextSampleBuffer() {
+            if Task.isCancelled { reader.cancelReading(); return [] }
+            guard let block = CMSampleBufferGetDataBuffer(buffer) else { continue }
+            let length = block.dataLength
+            guard length > 0 else { continue }
+            var chunk = Data(count: length)
+            chunk.withUnsafeMutableBytes { raw in
+                if let dst = raw.baseAddress, let src = block.dataPointer {
+                    memcpy(dst, src, length)
+                }
+            }
+            pcm.append(chunk)
+        }
+        if reader.status == .failed { throw reader.error ?? AudioError.readerFailed }
+        return split(pcm: pcm, start: start)
+    }
+
+    // MARK: - 断句
+
+    private static func split(pcm: Data, start: Double) -> [AudioSegment] {
+        let samples = pcm.count / 2
+        guard samples >= frameSize else { return [] }
+        var values = [Int16](repeating: 0, count: samples)
+        pcm.withUnsafeBytes { raw in
+            values = Array(raw.bindMemory(to: Int16.self))
+        }
+        let frameCount = samples / frameSize
+        var energy = [Double](repeating: 0, count: frameCount)
+        for f in 0..<frameCount {
+            var sum = 0.0
+            let base = f * frameSize
+            for i in 0..<frameSize {
+                let v = Double(values[base + i])
+                sum += v * v
+            }
+            energy[f] = sqrt(sum / Double(frameSize))
+        }
+        let sorted = energy.sorted()
+        let p85 = sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.85))]
+        let threshold = max(38.0, min(420.0, p85 * 0.09))
+
+        // 有声帧连成段，间隔 0.4 秒以内的静音不断开
+        var voiced = [Bool](repeating: false, count: frameCount)
+        for f in 0..<frameCount { voiced[f] = energy[f] > threshold }
+        var runs: [(Int, Int)] = []
+        var i = 0
+        while i < frameCount {
+            if voiced[i] {
+                var j = i
+                var quiet = 0
+                while j < frameCount {
+                    if voiced[j] {
+                        quiet = 0
+                    } else {
+                        quiet += 1
+                        if quiet > 20 { break }
+                    }
+                    j += 1
+                }
+                runs.append((i, max(i + 1, j - quiet)))
+                i = max(j, i + 1)
+            } else {
+                i += 1
+            }
+        }
+        // 合并间隔不超过 0.4 秒的两段
+        var merged: [(Int, Int)] = []
+        for run in runs {
+            if let last = merged.last, run.0 - last.1 <= 20 {
+                merged[merged.count - 1] = (last.0, run.1)
+            } else {
+                merged.append(run)
+            }
+        }
+        // 太长的在中间最安静处切开
+        let maxFrames = Int(maxSegment / frameSeconds)
+        var cut: [(Int, Int)] = []
+        for run in merged {
+            var s = run.0
+            var e = run.1
+            while e - s > maxFrames {
+                let mid = s + (e - s) / 2
+                let window = min(60, maxFrames / 4)
+                var best = mid
+                var bestValue = Double.greatestFiniteMagnitude
+                let low = max(s + 1, mid - window)
+                let high = min(e - 1, mid + window)
+                if low < high {
+                    for f in low..<high where energy[f] < bestValue {
+                        bestValue = energy[f]
+                        best = f
+                    }
+                }
+                cut.append((s, best))
+                s = best
+            }
+            cut.append((s, e))
+        }
+        // 太短的并进相邻段
+        let minFrames = Int(minSegment / frameSeconds)
+        var usable: [(Int, Int)] = []
+        var index = 0
+        while index < cut.count {
+            let run = cut[index]
+            if run.1 - run.0 < minFrames {
+                if let last = usable.last {
+                    usable[usable.count - 1] = (last.0, run.1)
+                } else if index + 1 < cut.count {
+                    usable.append((run.0, cut[index + 1].1))
+                    index += 1
+                }
+            } else {
+                usable.append(run)
+            }
+            index += 1
+        }
+
+        var result: [AudioSegment] = []
+        for (s, e) in usable {
+            let from = s * frameSize
+            let to = min(samples, e * frameSize)
+            guard to - from >= frameSize else { continue }
+            let byteCount = (to - from) * 2
+            var chunk = Data(count: byteCount)
+            chunk.withUnsafeMutableBytes { dstRaw in
+                values.withUnsafeBytes { srcRaw in
+                    guard let dst = dstRaw.baseAddress,
+                          let src = srcRaw.baseAddress else { return }
+                    // 每个 Int16 占 2 字节，from 是采样点下标 → 字节偏移 = from * 2
+                    memcpy(dst, src.advanced(by: from), byteCount)
+                }
+            }
+            result.append(AudioSegment(start: start + Double(from) / sampleRate,
+                                       end: start + Double(to) / sampleRate,
+                                       pcm: chunk))
+        }
+        return result
+    }
+}

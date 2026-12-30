@@ -1,0 +1,93 @@
+译幕 iOS App —— 在 Windows 上把 .ipa 弄出来的三条路
+=====================================================
+
+一句话结论：不用 Mac 也能编译。三条路，按「省事程度」排。
+
+
+【路线一】GitHub Actions 云编译（推荐，最省事）
+----------------------------------------------
+耗时：第一次 10 分钟配置，之后每次点一下，等 3-8 分钟出包
+花费：0 元（公开仓库的 macOS 云机器免费）
+需要：一个 GitHub 账号
+
+怎么走：
+  1. 双击 toolbox\push-to-github.cmd
+     （它会把整个 app-src 提交成一个 git 仓库，并推到你新建的 GitHub 仓库）
+  2. 在 https://github.com/new 建仓库：
+       - 名字随便，比如 yimu-ios
+       - 选 Public（公开仓库的 macOS runner 不计费；私有仓库会扣额度）
+       - 不要勾 README / .gitignore / license
+  3. 回到脚本窗口，粘贴仓库地址，脚本自动推送
+  4. 打开仓库的 Actions 页，等「构建未签名 ipa」跑完
+  5. 页面底部 Artifacts 下载 Yimu-unsigned-ipa，解压得到 Yimu-unsigned.ipa
+  6. 用你现有的侧载工具（iPASide / Sideloadly）用自己的免费 Apple ID 签名，
+     装到 iPhone。签名 7 天过期，过期再签一次。
+
+这条路的要点：
+  - 云机器上跑的是真正的 Xcode，编出来的包和 Mac 上编的一模一样
+  - 源码不需要公开 —— 但如果不想公开，可以建私有仓库，
+    私有仓库免费额度是每月 2000 分钟里按 10 倍折算，约 200 分钟，够用
+  - 每次改代码后重新跑一次脚本，Actions 会自动重新编译
+
+
+【路线二】xtool 本地编译（完全离线，不碰 GitHub）
+--------------------------------------------------
+耗时：第一次 40-60 分钟装环境（要下 12 GB 的 Xcode.xip），之后每次 3-5 分钟
+花费：0 元
+需要：一个免费 Apple ID
+
+原理：xtool 是个开源的「跨平台 Xcode」，在 Linux/WSL 上用官方 Swift 编译器
+      + 从 Xcode.xip 里抽出来的 iOS SDK 编译，直接用你的 Apple ID 签名，
+      通过数据线装进手机。
+
+怎么走（在 Windows 上）：
+  1. 装 WSL 的 Ubuntu：wsl --install -d Ubuntu-24.04
+  2. 把手机用数据线连电脑，在 WSL 里用 usbipd 把 USB 转给 Linux
+  3. WSL 里装 Swift 6.4 工具链
+  4. 下载 Xcode 27.x 的 .xip（Apple 官网，免费，需要登录 Apple 账号），
+     解压出 iOS SDK 交给 xtool
+  5. 装 xtool，跑 xtool setup
+  6. xtool auth 登录你的免费 Apple ID（输密码 + 6 位验证码）
+  7. 编译并安装：
+       xtool xcodebuild --project Yimu.xcodeproj --sign --ipa
+       xtool install --launch Yimu.ipa
+
+这条路的坑（务必先看）：
+  - 要下 12 GB 的 Xcode.xip，磁盘和时间都吃紧
+  - WSL 的 USB 直通（usbipd-win）容易连不上，多半要折腾
+  - WSL 下 Apple 的 actool 不可用 → 【图标编不出来】
+    所以走这条路必须先把 app-src\Yimu\Assets.xcassets 整个删掉
+    （图标可有可无，不影响功能）；或者接受编译报错
+  - xtool 的 Xcode 工程支持还在 2.0 beta，稳定性不如路线一
+  - 免费 Apple ID：签出来的包 7 天过期，手机上最多同时装 3 个自签 App
+
+
+【路线三】租一台云 Mac（要真 Xcode + 图形界面时选这条）
+------------------------------------------------------
+耗时：开机 2 分钟 + 编译 10 分钟
+花费：约 1-10 美元/小时（MacinCloud 约 $1/小时，AWS EC2 Mac 约 $0.65/小时）
+需要：信用卡 + 会用远程桌面
+
+怎么走：
+  1. 在 MacinCloud / AWS / Scaleway 租一台 Mac mini（M1 或 M2）
+  2. 远程桌面连进去
+  3. 装 Xcode、装 XcodeGen（brew install xcodegen）
+  4. 把源码传上去，xcodegen generate，然后在 Xcode 里用你的免费 Apple ID 签名
+  5. 导出 ipa，用侧载工具装到手机
+
+这条路的意义：
+  - 图形界面，跟 Mac 上编译一模一样，最不容易出错
+  - 一次性编译、然后关掉机器（按小时计费，很便宜）
+  - 缺点是租的是别人的机器，源码会经过对方的服务器
+
+
+【怎么选】
+  - 想要最少的折腾 → 路线一（GitHub Actions）
+  - 想要完全离线、源码不过任何第三方 → 路线二（xtool），但要删图标、忍受坑
+  - 想要图形界面、或者要在云 Mac 上顺便做别的事 → 路线三
+
+
+【关于签名有效期】
+  免费 Apple ID 签出来的包 7 天过期，一周重签一次。
+  这和你现在给 XToys 续签是同一套流程，不增加额外负担。
+  付费开发者账号（99 美元/年）签出来的是 1 年有效，但只是省得每周点一次。
