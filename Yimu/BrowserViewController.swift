@@ -595,7 +595,11 @@ final class BrowserViewController: UIViewController {
                     }
                 }
                 if downloadDecodeUntil < 0 { downloadDecodeUntil = now }
-                if now + 20 > downloadDecodeUntil {
+                // 2.12：缓冲领先播放头 120 秒以内就一直解。
+                // （2.11 写的是 20 秒 —— 每解完一个 45 秒的窗口就空转 25 秒等画面追上来，
+                //   有效速度只有 1.1 倍实时，字幕永远追不上画面。诊断里每批字幕之间
+                //   那 23～38 秒的空档就是它。）
+                if now + 120 > downloadDecodeUntil {
                     if !desktopChecked {
                         desktopChecked = true
                         var ok = false
@@ -630,31 +634,57 @@ final class BrowserViewController: UIViewController {
                     if report.segments.isEmpty {
                         downloadDecodeUntil = from + window
                     } else {
-                        for (index, segment) in report.segments.enumerated() {
+                        // 2.12：一次并发送 3 段去识别，别一段一段磨。
+                        // 三段同时在飞，台式机那边的识别时间就重叠起来了。
+                        let lang = language
+                        let batchSize = 3
+                        var base = 0
+                        while base < report.segments.count {
                             if Task.isCancelled { return }
-                            let seconds = Double(segment.pcm.count / 2) / 16000.0
-                            downloadSent += 1
-                            do {
-                                let translated = try await DesktopClient.shared.speech(pcm: segment.pcm, lang: language)
-                                if index < 8 || translated.zh.isEmpty {
-                                    Diagnostics.send(["stage": "speech-one",
+                            let end = min(base + batchSize, report.segments.count)
+                            let batch = Array(report.segments[base..<end])
+                            var jobs: [Task<(Int, DesktopResult?, String), Never>] = []
+                            for (offset, segment) in batch.enumerated() {
+                                let pcm = segment.pcm
+                                let index = base + offset
+                                jobs.append(Task {
+                                    do {
+                                        let r = try await DesktopClient.shared.speech(pcm: pcm, lang: lang)
+                                        return (index, r, "")
+                                    } catch {
+                                        return (index, nil, "\(error)")
+                                    }
+                                })
+                            }
+                            for job in jobs {
+                                let (index, translated, errText) = await job.value
+                                if Task.isCancelled { return }
+                                let segment = report.segments[index]
+                                let seconds = Double(segment.pcm.count / 2) / 16000.0
+                                downloadSent += 1
+                                if let translated = translated {
+                                    if index < 8 || translated.zh.isEmpty {
+                                        Diagnostics.send(["stage": "speech-one",
+                                                          "index": index,
+                                                          "seconds": seconds,
+                                                          "zh": String(translated.zh.prefix(80)),
+                                                          "src": String(translated.source.prefix(60)),
+                                                          "empty": translated.zh.isEmpty])
+                                    }
+                                    if !translated.zh.isEmpty {
+                                        cues.append(Caption(start: segment.start, end: segment.end,
+                                                            zh: translated.zh, src: translated.source))
+                                        downloadDecodeUntil = max(downloadDecodeUntil, segment.end)
+                                        downloadSegments += 1
+                                    }
+                                } else {
+                                    Diagnostics.send(["stage": "speech-error",
                                                       "index": index,
                                                       "seconds": seconds,
-                                                      "zh": String(translated.zh.prefix(80)),
-                                                      "src": String(translated.source.prefix(60)),
-                                                      "empty": translated.zh.isEmpty])
+                                                      "error": errText])
                                 }
-                                guard !translated.zh.isEmpty else { continue }
-                                cues.append(Caption(start: segment.start, end: segment.end,
-                                                    zh: translated.zh, src: translated.source))
-                                downloadDecodeUntil = max(downloadDecodeUntil, segment.end)
-                                downloadSegments += 1
-                            } catch {
-                                Diagnostics.send(["stage": "speech-error",
-                                                  "index": index,
-                                                  "seconds": seconds,
-                                                  "error": describe(error)])
                             }
+                            base = end
                         }
                         await pushCues()
                         syncLibrary(entry)
@@ -664,7 +694,8 @@ final class BrowserViewController: UIViewController {
                                       "decodedUntil": downloadDecodeUntil, "cues": cues.count,
                                       "sent": downloadSegments])
                 }
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                // 有活干的时候少歇一会儿，别白白浪费时间
+                try? await Task.sleep(nanoseconds: 400_000_000)
             }
             syncLibrary(entry)
         } catch {
