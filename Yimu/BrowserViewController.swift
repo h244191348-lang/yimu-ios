@@ -46,6 +46,7 @@ final class BrowserViewController: UIViewController {
     private var tapDiag: [String: Any] = [:]
     private var downloadBytes: Int64 = 0
     private var downloadSegments = 0
+    private var downloadSent = 0
     private var downloadDecodeUntil: Double = -1
 
     init() {
@@ -179,6 +180,7 @@ final class BrowserViewController: UIViewController {
         tapGotSound = false
         downloadBytes = 0
         downloadSegments = 0
+        downloadSent = 0
         downloadDecodeUntil = -1
 
         // 主路：页面内收音
@@ -416,28 +418,73 @@ final class BrowserViewController: UIViewController {
             // 边看边解：按视频当前播放位置往后解。
             // 字幕时间就是文件里的时间，也就是画面时间 —— 严格对齐，不追不赶。
             var firstWindow = true
+            var desktopChecked = false
             while !Task.isCancelled {
                 let now = await currentTime()
                 if downloadDecodeUntil < 0 { downloadDecodeUntil = now }
                 if now + 20 > downloadDecodeUntil {
+                    if !desktopChecked {
+                        desktopChecked = true
+                        var ok = false
+                        var err = ""
+                        do {
+                            ok = try await DesktopClient.shared.check()
+                        } catch {
+                            err = describe(error)
+                        }
+                        Diagnostics.send(["stage": "desktop-check", "ok": ok, "error": err])
+                    }
                     let from = max(0, downloadDecodeUntil)
                     let window: Double = firstWindow ? 20 : 45
                     firstWindow = false
-                    let segments = try await MediaDownloader.decodeAudio(file: target, from: from, seconds: window)
-                    if segments.isEmpty {
+                    var report: MediaDownloader.DecodeReport
+                    do {
+                        report = try await MediaDownloader.decodeReport(file: target, from: from, seconds: window)
+                    } catch {
+                        // 这一段解不出来（音轨可能不在这个时间窗里），整段再试一次
+                        Diagnostics.send(["stage": "decode-error", "window": "\(Int(from))s+\(Int(window))s",
+                                          "error": describe(error)])
+                        report = try await MediaDownloader.decodeReport(file: target, from: 0, seconds: 0)
+                    }
+                    Diagnostics.send(["stage": "decode-done",
+                                      "window": report.window,
+                                      "segments": report.segments.count,
+                                      "pcmBytes": report.pcmBytes,
+                                      "peak": report.peak,
+                                      "trackDuration": report.trackDuration,
+                                      "tracks": report.trackCount,
+                                      "fileBytes": downloaded])
+                    if report.segments.isEmpty {
                         downloadDecodeUntil = from + window
                     } else {
-                        for segment in segments {
+                        for (index, segment) in report.segments.enumerated() {
                             if Task.isCancelled { return }
-                            let translated = try await DesktopClient.shared.speech(pcm: segment.pcm, lang: language)
-                            guard !translated.zh.isEmpty else { continue }
-                            cues.append(Caption(start: segment.start, end: segment.end,
-                                                zh: translated.zh, src: translated.source))
-                            downloadDecodeUntil = max(downloadDecodeUntil, segment.end)
-                            downloadSegments += 1
+                            let seconds = Double(segment.pcm.count / 2) / 16000.0
+                            downloadSent += 1
+                            do {
+                                let translated = try await DesktopClient.shared.speech(pcm: segment.pcm, lang: language)
+                                if index < 8 || translated.zh.isEmpty {
+                                    Diagnostics.send(["stage": "speech-one",
+                                                      "index": index,
+                                                      "seconds": seconds,
+                                                      "zh": String(translated.zh.prefix(80)),
+                                                      "src": String(translated.source.prefix(60)),
+                                                      "empty": translated.zh.isEmpty])
+                                }
+                                guard !translated.zh.isEmpty else { continue }
+                                cues.append(Caption(start: segment.start, end: segment.end,
+                                                    zh: translated.zh, src: translated.source))
+                                downloadDecodeUntil = max(downloadDecodeUntil, segment.end)
+                                downloadSegments += 1
+                            } catch {
+                                Diagnostics.send(["stage": "speech-error",
+                                                  "index": index,
+                                                  "seconds": seconds,
+                                                  "error": describe(error)})
+                            }
                         }
                         await pushCues()
-                        statusLabel.text = "画面 \(Int(now)) 秒 · 字幕解到 \(Int(downloadDecodeUntil)) 秒 · 已翻译 \(downloadSegments) 句"
+                        statusLabel.text = "画面 \(Int(now)) 秒 · 解到 \(Int(downloadDecodeUntil)) 秒 · 送了 \(downloadSent) 段 · 出 \(downloadSegments) 句"
                     }
                     Diagnostics.send(["stage": "decode-progress", "now": now,
                                       "decodedUntil": downloadDecodeUntil, "cues": cues.count,

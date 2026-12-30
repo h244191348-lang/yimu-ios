@@ -85,11 +85,30 @@ enum MediaDownloader {
         return url
     }
 
+    /// 解码结果里带上诊断信息：出了多少 PCM、峰值多大、轨道有多长
+    struct DecodeReport {
+        let segments: [AudioSegment]
+        let pcmBytes: Int
+        let peak: Double
+        let trackDuration: Double
+        let trackCount: Int
+        let window: String
+    }
+
     /// 从文件里读出音轨，切成能送去识别的小段
     static func decodeAudio(file: URL, from start: Double = 0, seconds: Double = 0) async throws -> [AudioSegment] {
+        try await decodeReport(file: file, from: start, seconds: seconds).segments
+    }
+
+    /// 和 decodeAudio 一样，但把诊断信息一并带回来
+    static func decodeReport(file: URL, from start: Double = 0, seconds: Double = 0) async throws -> DecodeReport {
         let asset = AVURLAsset(url: file)
         let tracks = try await asset.loadTracks(withMediaType: .audio)
         guard let track = tracks.first else { throw MediaError.noAudioTrack }
+        var trackDuration = 0.0
+        if let range = try? await track.load(.timeRange) {
+            trackDuration = range.duration.seconds
+        }
         let reader = try AVAssetReader(asset: asset)
         let settings: [String: Any] = [
             AVFormatIDKey: kAudioFormatLinearPCM,
@@ -111,7 +130,7 @@ enum MediaDownloader {
         guard reader.startReading() else { throw reader.error ?? MediaError.noAudioTrack }
         var pcm = Data()
         while reader.status == .reading, let buffer = output.copyNextSampleBuffer() {
-            if Task.isCancelled { reader.cancelReading(); return [] }
+            if Task.isCancelled { reader.cancelReading(); return DecodeReport(segments: [], pcmBytes: 0, peak: 0, trackDuration: trackDuration, trackCount: tracks.count, window: windowText(start, seconds)) }
             guard let block = CMSampleBufferGetDataBuffer(buffer) else { continue }
             let length = CMBlockBufferGetDataLength(block)
             guard length > 0 else { continue }
@@ -124,6 +143,14 @@ enum MediaDownloader {
             pcm.append(chunk)
         }
         if reader.status == .failed { throw reader.error ?? MediaError.noAudioTrack }
-        return AudioExtractor.segment(pcm: pcm, start: start)
+        let peak = AudioExtractor.peak(pcm: pcm)
+        let segments = AudioExtractor.segment(pcm: pcm, start: start)
+        return DecodeReport(segments: segments, pcmBytes: pcm.count, peak: peak,
+                             trackDuration: trackDuration, trackCount: tracks.count,
+                             window: windowText(start, seconds))
+    }
+
+    private static func windowText(_ start: Double, _ seconds: Double) -> String {
+        seconds > 0 ? "\(Int(start))s+\(Int(seconds))s" : "整段"
     }
 }

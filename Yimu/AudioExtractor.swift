@@ -35,6 +35,21 @@ enum AudioExtractor {
         split(pcm: pcm, start: start)
     }
 
+    /// PCM 的峰值（0~1）。用来判断解出来的到底是声音还是一片零。
+    static func peak(pcm: Data) -> Double {
+        let samples = pcm.count / 2
+        guard samples > 0 else { return 0 }
+        var best: Double = 0
+        pcm.prefix(samples * 2).withUnsafeBytes { raw in
+            let values = raw.bindMemory(to: Int16.self)
+            for v in values {
+                let a = abs(Double(v)) / 32768.0
+                if a > best { best = a }
+            }
+        }
+        return best
+    }
+
     /// 读 [start, start+seconds) 这一段音频，切成若干可送去识别的小段。
     ///
     /// - Parameters:

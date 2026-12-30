@@ -144,7 +144,13 @@
   function paint() {
     if (!video) return;
     const now = video.currentTime;
-    const hit = cues.find(c => now >= c.s && now < c.e);
+    let hit = cues.find(c => now >= c.s && now < c.e);
+    if (!hit) {
+      // 识别翻译比画面慢几秒的时候，退一步：
+      // 找离当前时间最近的那条，别让字幕整个不出现。
+      const near = cues.filter(c => now >= c.s - 8 && now <= c.e + 12);
+      hit = near.length ? near[near.length - 1] : null;
+    }
     const el = ensureOverlay();
     if (!el) return;
     const zh = el.querySelector('.yimu-zh');
