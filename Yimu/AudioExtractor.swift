@@ -58,16 +58,15 @@ enum AudioExtractor {
         while reader.status == .reading, let buffer = output.copyNextSampleBuffer() {
             if Task.isCancelled { reader.cancelReading(); return [] }
             guard let block = CMSampleBufferGetDataBuffer(buffer) else { continue }
-            let length = block.dataLength
+            let length = CMBlockBufferGetDataLength(block)
             guard length > 0 else { continue }
-            // CMBlockBuffer 没有 dataPointer 属性，要用 C 函数 CMBlockBufferGetDataPointer
-            guard let src = CMBlockBufferGetDataPointer(block) else { continue }
+            // CMBlockBuffer 没有 dataPointer 属性，用 C 函数把字节拷出来
             var chunk = Data(count: length)
-            chunk.withUnsafeMutableBytes { raw in
-                if let dst = raw.baseAddress {
-                    memcpy(dst, UnsafeRawPointer(src), length)
-                }
+            let copied = chunk.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) -> Bool in
+                guard let dst = raw.baseAddress else { return false }
+                return CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length, destination: dst) == 0
             }
+            guard copied else { continue }
             pcm.append(chunk)
         }
         if reader.status == .failed { throw reader.error ?? AudioError.readerFailed }
@@ -132,19 +131,20 @@ enum AudioExtractor {
                 merged.append(run)
             }
         }
-        // 太长的在中间最安静处切开
+        // 太长的在中间最安静处切开，并且保证每段不超过 8 秒
+        // （台式机 /speech 只收 0.5~8 秒的 PCM，超了直接回 400）
         let maxFrames = Int(maxSegment / frameSeconds)
         var cut: [(Int, Int)] = []
         for run in merged {
             var s = run.0
-            var e = run.1
+            let e = run.1
             while e - s > maxFrames {
-                let mid = s + (e - s) / 2
+                let mid = s + maxFrames / 2
                 let window = min(60, maxFrames / 4)
-                var best = mid
+                var best = s + maxFrames
                 var bestValue = Double.greatestFiniteMagnitude
                 let low = max(s + 1, mid - window)
-                let high = min(e - 1, mid + window)
+                let high = min(s + maxFrames, mid + window)
                 if low < high {
                     for f in low..<high where energy[f] < bestValue {
                         bestValue = energy[f]
@@ -154,29 +154,35 @@ enum AudioExtractor {
                 cut.append((s, best))
                 s = best
             }
-            cut.append((s, e))
+            if e > s { cut.append((s, e)) }
         }
-        // 太短的并进相邻段
-        let minFrames = Int(minSegment / frameSeconds)
+        // 相邻的段能并就并，合并后仍然不许超过 8 秒
         var usable: [(Int, Int)] = []
-        var index = 0
-        while index < cut.count {
-            let run = cut[index]
-            if run.1 - run.0 < minFrames {
-                if let last = usable.last {
-                    usable[usable.count - 1] = (last.0, run.1)
-                } else if index + 1 < cut.count {
-                    usable.append((run.0, cut[index + 1].1))
-                    index += 1
-                }
+        for run in cut {
+            if let last = usable.last, run.1 - last.0 <= maxFrames {
+                usable[usable.count - 1] = (last.0, run.1)
             } else {
                 usable.append(run)
             }
-            index += 1
+        }
+        // 太短的并进相邻段；并不进去又不足 0.5 秒的就丢掉
+        let minFrames = Int(minSegment / frameSeconds)
+        let hardMinFrames = 25                      // 0.5 秒
+        var final: [(Int, Int)] = []
+        for run in usable {
+            if run.1 - run.0 >= minFrames {
+                final.append(run)
+                continue
+            }
+            if let last = final.last, run.1 - last.0 <= maxFrames {
+                final[final.count - 1] = (last.0, run.1)
+            } else if run.1 - run.0 >= hardMinFrames {
+                final.append(run)
+            }
         }
 
         var result: [AudioSegment] = []
-        for (s, e) in usable {
+        for (s, e) in final {
             let from = s * frameSize
             let to = min(samples, e * frameSize)
             guard to - from >= frameSize else { continue }
