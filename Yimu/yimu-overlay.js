@@ -186,6 +186,21 @@
       try { return new URL(raw, document.baseURI || location.href).href; } catch (e) { return null; }
     },
     currentTime() { return video ? video.currentTime : 0; },
+    // 正在播吗（原生侧用它提醒用户先把正片播起来）
+    playing() { return !!video && !video.paused && !video.ended; },
+    // 视频源是什么类型：原生侧据此判断能不能取到音轨
+    sourceKind() {
+      if (!video) return '';
+      const raw = video.currentSrc || video.src || '';
+      if (!raw) return '';
+      if (raw.indexOf('blob:') === 0) return 'blob';
+      if (/\.m3u8(\?|$)/i.test(raw)) return 'HLS';
+      if (/\.mpd(\?|$)/i.test(raw)) return 'DASH';
+      if (/\.(mp4|m4v|mov)(\?|$)/i.test(raw)) return 'MP4';
+      if (/\.(webm|ogv)(\?|$)/i.test(raw)) return 'WebM';
+      if (/\.(ts|m4s)(\?|$)/i.test(raw)) return '分片';
+      return '直链';
+    },
     duration() { return video && isFinite(video.duration) ? video.duration : 0; },
     cues(list) {
       cues = (list || []).map(c => ({

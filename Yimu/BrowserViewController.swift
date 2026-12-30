@@ -19,6 +19,7 @@ final class BrowserViewController: UIViewController {
     private let overlayScript: String
 
     private var worker: Task<Void, Never>?
+    private var workerToken = 0
     private var cues: [Caption] = []
     private var preparedUntil: Double = 0
     private var language = "en"
@@ -126,29 +127,37 @@ final class BrowserViewController: UIViewController {
     @objc private func toggleTranslate() {
         if translating {
             translating = false
+            workerToken += 1              // 旧任务结束时不要把状态改回去
             worker?.cancel()
             worker = nil
             statusLabel.text = "已停止，字幕保留"
             return
         }
         translating = true
+        workerToken += 1
+        let token = workerToken
         statusLabel.text = "正在找视频…"
         worker?.cancel()
         worker = Task { [weak self] in
             guard let self = self else { return }
             await self.run()
+            if self.workerToken == token { self.translating = false }
         }
     }
 
     private func run() async {
         guard var info = await videoInfo() else {
-            statusLabel.text = "这一页没有可翻译的视频，先播放正片再点「译幕」"
+            statusLabel.text = "没找到能翻译的视频：先在页面上把正片播起来，再点「译幕」"
             translating = false
             return
         }
         cues = []
         preparedUntil = info.time
-        statusLabel.text = "正在预读音轨…"
+        let cookies = await pageCookies()
+        var note = "正在预读音轨…"
+        if !info.kind.isEmpty { note += "（\(info.kind)）" }
+        if !info.playing { note += "，视频现在是暂停的" }
+        statusLabel.text = note
         var lastCheck = Date()
         var currentURL = info.url.absoluteString
         while !Task.isCancelled {
@@ -170,7 +179,7 @@ final class BrowserViewController: UIViewController {
                 if end - from >= 1 {
                     preparedUntil = end
                     do {
-                        let segments = try await AudioExtractor.segments(url: info.url, from: from, seconds: end - from)
+                        let segments = try await AudioExtractor.segments(url: info.url, from: from, seconds: end - from, cookies: cookies)
                         for segment in segments {
                             if Task.isCancelled { return }
                             let result = try await DesktopClient.shared.speech(pcm: segment.pcm, lang: language)
@@ -180,7 +189,9 @@ final class BrowserViewController: UIViewController {
                         }
                         statusLabel.text = "前方可用 \(Int(max(0, preparedUntil - now))) 秒"
                     } catch {
-                        statusLabel.text = error.localizedDescription
+                        // 取消是用户自己按了停止，不该当成错误显示出来
+                        if Task.isCancelled || isCancellation(error) { break }
+                        statusLabel.text = describe(error)
                         try? await Task.sleep(nanoseconds: 2_000_000_000)
                     }
                 }
@@ -189,15 +200,63 @@ final class BrowserViewController: UIViewController {
         }
     }
 
-    private func videoInfo() async -> (url: URL, time: Double, duration: Double)? {
-        let script = "(function(){var v=window.__yimu;if(!v||!v.attach())return null;var u=v.videoURL();return u?{url:u,time:v.currentTime(),duration:v.duration()}:null;})()"
+    private func videoInfo() async -> (url: URL, time: Double, duration: Double, kind: String, playing: Bool)? {
+        let script = "(function(){var v=window.__yimu;if(!v||!v.attach())return null;var u=v.videoURL();if(!u)return null;return {url:u,time:v.currentTime(),duration:v.duration(),kind:(v.sourceKind?v.sourceKind():''),playing:(v.playing?v.playing():false)};})()"
         guard let value = try? await webView.evaluateJavaScript(script),
               let object = value as? [String: Any],
               let text = object["url"] as? String,
               let url = URL(string: text) else { return nil }
         let time = (object["time"] as? NSNumber)?.doubleValue ?? 0
         let duration = (object["duration"] as? NSNumber)?.doubleValue ?? 0
-        return (url, time, duration)
+        let kind = object["kind"] as? String ?? ""
+        let playing = (object["playing"] as? NSNumber)?.boolValue ?? false
+        return (url, time, duration, kind, playing)
+    }
+
+    /// 页面里已有的 Cookie：有些站的音轨要带登录态才给。AVURLAsset 的媒体请求
+    /// 默认读 HTTPCookieStorage.shared，把网页里的 Cookie 放进去就带上了。
+    private func pageCookies() async -> [HTTPCookie] {
+        await withCheckedContinuation { continuation in
+            webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
+                continuation.resume(returning: cookies)
+            }
+        }
+    }
+
+    /// 取消是用户自己按了停止，不算错误。
+    private func isCancellation(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let urlError = error as? URLError, urlError.code == .cancelled { return true }
+        return false
+    }
+
+    /// 把错误翻成一句用户看得懂、知道下一步该干什么的话。
+    private func describe(_ error: Error) -> String {
+        if error is CancellationError { return "已停止" }
+        if let desktop = error as? DesktopError {
+            if case let .http(code, _) = desktop {
+                switch code {
+                case 401, 403: return "台式机不认这个密钥：点右上角齿轮重新填访问密钥"
+                case 1100: return "台式机会话过期了：在电脑上重登一次 Apple 账号再回来"
+                case 400: return "台式机说这段音频它不收（400），换一段视频试试"
+                default: break
+                }
+            }
+            return desktop.errorDescription ?? "台式机出错了"
+        }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .cancelled: return "已停止"
+            case .notConnectedToInternet: return "手机没联网，或者连的不是家里那个 Wi-Fi"
+            case .cannotFindHost: return "台式机地址写错了：点右上角齿轮改一下"
+            case .cannotConnectToHost: return "连不上台式机：确认 2.2 开着「开启手机连接」，且两台机器同一个 Wi-Fi"
+            case .timedOut: return "台式机一直没回话，识别可能超时了"
+            case .networkConnectionLost: return "和台式机的连接断了"
+            case .dataNotAllowed: return "系统拦了局域网请求：设置 → 隐私与安全性 → 本地网络"
+            default: return "网络错误：\(urlError.localizedDescription)"
+            }
+        }
+        return "出错了：\(error.localizedDescription)"
     }
 
     private func currentTime() async -> Double {

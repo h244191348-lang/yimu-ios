@@ -31,7 +31,12 @@ enum AudioExtractor {
     private static let frameSeconds = 0.02
 
     /// 读 [start, start+seconds) 这一段音频，切成若干可送去识别的小段。
-    static func segments(url: URL, from start: Double, seconds: Double) async throws -> [AudioSegment] {
+    static func segments(url: URL, from start: Double, seconds: Double, cookies: [HTTPCookie] = []) async throws -> [AudioSegment] {
+        // 有些站的音轨要带页面 Cookie 才给。AVURLAsset 的媒体请求默认读
+        // HTTPCookieStorage.shared，把网页里已有的 Cookie 放进去就带上了。
+        for cookie in cookies {
+            HTTPCookieStorage.shared.setCookie(cookie)
+        }
         let asset = AVURLAsset(url: url)
         let tracks = try await asset.loadTracks(withMediaType: .audio)
         guard let track = tracks.first else { throw AudioError.noAudio }
