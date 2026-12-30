@@ -1,0 +1,12 @@
+# 统一行尾，避免不同平台 checkout 时把 LF 改成 CRLF。
+# 关键：workflow 里的 shell 脚本和 yml 一旦被改成 CRLF，Linux runner 上会直接报错。
+
+* text=auto eol=lf
+
+# 明确的例外
+*.cmd   text eol=crlf
+*.ps1   text eol=crlf
+*.txt   text eol=crlf
+*.png   binary
+*.ipa   binary
+*.zip   binary
