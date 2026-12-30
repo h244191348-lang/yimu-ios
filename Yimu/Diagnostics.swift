@@ -1,4 +1,4 @@
-// 诊断回传：把手机上的现场情况直接推回笔记本（192.168.31.17:17868）。
+﻿// 诊断回传：把手机上的现场情况直接推回笔记本（192.168.31.17:17868）。
 // 以前每次出问题都要靠截图 + 手打，这一版不用了 —— 出问题我自己就能看到。
 import Foundation
 
@@ -18,7 +18,7 @@ enum Diagnostics {
     static func send(_ payload: [String: Any]) {
         var body = payload
         body["app"] = "译幕"
-        body["version"] = "2.9"
+        body["version"] = "2.10"
         body["at"] = ISO8601DateFormatter().string(from: Date())
         let clean = sanitize(body)
         guard let data = try? JSONSerialization.data(withJSONObject: clean),

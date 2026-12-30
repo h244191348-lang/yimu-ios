@@ -46,6 +46,7 @@ final class BrowserViewController: UIViewController {
     private var tapDiag: [String: Any] = [:]
     private var downloadBytes: Int64 = 0
     private var downloadSegments = 0
+    private var downloadDecodeUntil: Double = -1
 
     init() {
         let config = WKWebViewConfiguration()
@@ -178,6 +179,7 @@ final class BrowserViewController: UIViewController {
         tapGotSound = false
         downloadBytes = 0
         downloadSegments = 0
+        downloadDecodeUntil = -1
 
         // 主路：页面内收音
         let mode = await startTap()
@@ -270,6 +272,7 @@ final class BrowserViewController: UIViewController {
     /// 页面里拖了进度条：旧的音频和画面对不上，丢掉重来
     func receiveReset() {
         tapQueue.removeAll()
+        downloadDecodeUntil = -1
         if !cues.isEmpty {
             cues = []
             Task { await self.pushCues() }
@@ -368,7 +371,6 @@ final class BrowserViewController: UIViewController {
         let cookies = await pageCookies()
         let identity = await pageIdentity()
         let cookieHeader = cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
-        let base = info.time
         statusLabel.text = "正在下载视频文件…（防盗链的站只能这样）"
         Diagnostics.send(["stage": "download-start",
                           "mediaURL": info.url.absoluteString,
@@ -377,72 +379,71 @@ final class BrowserViewController: UIViewController {
                           "cookies": cookieHeader,
                           "kind": info.kind])
 
+        // 整份只下一次：这个站的 MP4 索引（moov）在文件末尾，
+        // 只下一段是解不出来的，必须整份拿下来才能解码。
+        // 2.9 在这里出了个 bug：下完又接着下，文件被追加成两倍还停不下来。
         let dir = FileManager.default.temporaryDirectory
-        let target = dir.appendingPathComponent("yimu-stream-\(Int(Date().timeIntervalSince1970)).mp4")
+        let target = dir.appendingPathComponent("yimu-full-\(Int(Date().timeIntervalSince1970)).mp4")
         FileManager.default.createFile(atPath: target.path, contents: nil)
-        let chunk: Int64 = 2 * 1024 * 1024
+        let chunk: Int64 = 4 * 1024 * 1024
         var downloaded: Int64 = 0
-        var lastSent: Double = -1
-        var wholeFile = false
+        var total: Int64 = 0
 
         do {
+            let handle = try FileHandle(forWritingTo: target)
             while !Task.isCancelled {
-                let result: MediaDownloader.FetchResult
-                if wholeFile {
-                    result = try await MediaDownloader.fetch(url: info.url, cookies: cookies,
-                                                            referer: identity.referer,
-                                                            userAgent: identity.userAgent,
-                                                            range: nil)
-                } else {
-                    result = try await MediaDownloader.fetch(url: info.url, cookies: cookies,
+                let result = try await MediaDownloader.fetch(url: info.url, cookies: cookies,
                                                             referer: identity.referer,
                                                             userAgent: identity.userAgent,
                                                             range: downloaded...(downloaded + chunk - 1))
-                }
                 if result.data.isEmpty { break }
-                let handle = try FileHandle(forWritingTo: target)
-                handle.seekToEndOfFile()
-                handle.write(result.data)
-                try handle.close()
+                try handle.write(contentsOf: result.data)
                 downloaded += Int64(result.data.count)
                 downloadBytes = downloaded
+                if let t = result.totalLength, t > 0 { total = t }
+                statusLabel.text = "正在下载 \(Int(downloaded / 1024 / 1024)) MB / \(Int(total / 1024 / 1024)) MB"
                 Diagnostics.send(["stage": "download-chunk",
                                   "status": result.status,
                                   "bytes": result.data.count,
-                                  "total": result.totalLength ?? -1,
-                                  "contentRange": result.headers.first { $0.key.lowercased() == "content-range" }?.value ?? "",
+                                  "total": total,
                                   "downloaded": downloaded])
+                if total > 0 && downloaded >= total { break }
+                if result.data.count < Int(chunk) { break }
+            }
+            try handle.close()
+            Diagnostics.send(["stage": "download-done", "bytes": downloaded, "total": total])
 
-                let from = max(0, lastSent)
-                let segments: [AudioSegment]
-                do {
-                    segments = try await MediaDownloader.decodeAudio(file: target, from: from, seconds: 120)
-                } catch {
-                    // moov（索引）多半在文件末尾，前面的片段解不出来 -> 整份拉下来
-                    if !wholeFile {
-                        wholeFile = true
-                        downloaded = 0
-                        if let h = try? FileHandle(forWritingTo: target) {
-                            try? h.truncateFile(atOffset: 0)
+            // 边看边解：按视频当前播放位置往后解。
+            // 字幕时间就是文件里的时间，也就是画面时间 —— 严格对齐，不追不赶。
+            var firstWindow = true
+            while !Task.isCancelled {
+                let now = await currentTime()
+                if downloadDecodeUntil < 0 { downloadDecodeUntil = now }
+                if now + 20 > downloadDecodeUntil {
+                    let from = max(0, downloadDecodeUntil)
+                    let window: Double = firstWindow ? 20 : 45
+                    firstWindow = false
+                    let segments = try await MediaDownloader.decodeAudio(file: target, from: from, seconds: window)
+                    if segments.isEmpty {
+                        downloadDecodeUntil = from + window
+                    } else {
+                        for segment in segments {
+                            if Task.isCancelled { return }
+                            let translated = try await DesktopClient.shared.speech(pcm: segment.pcm, lang: language)
+                            guard !translated.zh.isEmpty else { continue }
+                            cues.append(Caption(start: segment.start, end: segment.end,
+                                                zh: translated.zh, src: translated.source))
+                            downloadDecodeUntil = max(downloadDecodeUntil, segment.end)
+                            downloadSegments += 1
                         }
-                        statusLabel.text = "文件头里没有索引，整份下载中…"
-                        continue
+                        await pushCues()
+                        statusLabel.text = "画面 \(Int(now)) 秒 · 字幕解到 \(Int(downloadDecodeUntil)) 秒 · 已翻译 \(downloadSegments) 句"
                     }
-                    throw error
+                    Diagnostics.send(["stage": "decode-progress", "now": now,
+                                      "decodedUntil": downloadDecodeUntil, "cues": cues.count,
+                                      "sent": downloadSegments])
                 }
-                for segment in segments {
-                    if Task.isCancelled { return }
-                    let translated = try await DesktopClient.shared.speech(pcm: segment.pcm, lang: language)
-                    if translated.zh.isEmpty { continue }
-                    lastSent = segment.end
-                    cues.append(Caption(start: base + segment.start, end: base + segment.end,
-                                        zh: translated.zh, src: translated.source))
-                    downloadSegments += 1
-                    await pushCues()
-                    statusLabel.text = "下载 \(Int(downloaded / 1024)) KB · 已翻译 \(downloadSegments) 段"
-                }
-                if result.data.count < chunk && !wholeFile { break }
-                try? await Task.sleep(nanoseconds: 500_000_000)
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
             }
         } catch {
             if Task.isCancelled || isCancellation(error) { return }
