@@ -57,26 +57,30 @@ jobs:
       - name: 装 XcodeGen
         run: |
           set -e
-          export HOMEBREW_NO_AUTO_UPDATE=1
-          export HOMEBREW_NO_INSTALL_CLEANUP=1
-          if brew install xcodegen; then
-            xcodegen --version
-          else
-            echo "brew 没装上，改用官方发布包"
-            mkdir -p xg
-            cd xg
-            curl -fsSL -o xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          # 先走官方发布包（5.8 MB，比 brew 快很多），失败了再退回 brew
+          OK=0
+          mkdir -p xg
+          cd xg
+          if curl -fsSL --retry 3 -o xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip; then
             unzip -o -q xcodegen.zip
             SRC=""
             for f in bin/xcodegen xcodegen; do
               if [ -f "$f" ]; then SRC="$f"; break; fi
             done
             if [ -z "$SRC" ]; then SRC=$(find . -type f -name xcodegen | head -1); fi
-            if [ -z "$SRC" ]; then echo "发布包里没找到 xcodegen 可执行文件"; exit 1; fi
-            sudo cp "$SRC" /usr/local/bin/xcodegen
-            sudo chmod +x /usr/local/bin/xcodegen
-            xcodegen --version
+            if [ -z "$SRC" ]; then echo "发布包里没找到 xcodegen 可执行文件"; else
+              sudo cp "$SRC" /usr/local/bin/xcodegen
+              sudo chmod +x /usr/local/bin/xcodegen
+              OK=1
+            fi
           fi
+          if [ "$OK" != "1" ]; then
+            echo "发布包这条路走不通，改用 brew"
+            export HOMEBREW_NO_AUTO_UPDATE=1
+            export HOMEBREW_NO_INSTALL_CLEANUP=1
+            brew install xcodegen
+          fi
+          xcodegen --version
 
       - name: 生成 Xcode 工程
         run: |

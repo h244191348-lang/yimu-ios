@@ -60,10 +60,12 @@ enum AudioExtractor {
             guard let block = CMSampleBufferGetDataBuffer(buffer) else { continue }
             let length = block.dataLength
             guard length > 0 else { continue }
+            // CMBlockBuffer 没有 dataPointer 属性，要用 C 函数 CMBlockBufferGetDataPointer
+            guard let src = CMBlockBufferGetDataPointer(block) else { continue }
             var chunk = Data(count: length)
             chunk.withUnsafeMutableBytes { raw in
-                if let dst = raw.baseAddress, let src = block.dataPointer {
-                    memcpy(dst, src, length)
+                if let dst = raw.baseAddress {
+                    memcpy(dst, UnsafeRawPointer(src), length)
                 }
             }
             pcm.append(chunk)
@@ -78,8 +80,9 @@ enum AudioExtractor {
         let samples = pcm.count / 2
         guard samples >= frameSize else { return [] }
         var values = [Int16](repeating: 0, count: samples)
-        pcm.withUnsafeBytes { raw in
-            values = Array(raw.bindMemory(to: Int16.self, count: samples))
+        pcm.prefix(samples * 2).withUnsafeBytes { raw in
+            // UnsafeRawBufferPointer.bindMemory 只吃 to:，元素个数由字节数自动算
+            values = Array(raw.bindMemory(to: Int16.self))
         }
         let frameCount = samples / frameSize
         var energy = [Double](repeating: 0, count: frameCount)
