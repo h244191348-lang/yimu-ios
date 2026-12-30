@@ -19,10 +19,14 @@ targets:
       # 否则 Bundle.main.url(forResource:"yimu-overlay") 取不到，字幕会静默失效
       - path: Yimu/yimu-overlay.js
         buildPhase: resources
-    info:
-      path: Yimu/Info.plist
+    # 注意：这里不能写 info: { path: ... }
+    # 写了 XcodeGen 就会用自己的默认模板把 Info.plist 整个覆盖掉，
+    # 结果 ATS 局域网放行、NSLocalNetworkUsageDescription、显示名、屏幕方向全丢，
+    # 装到手机上连台式机都连不上。
+    # 改成用 INFOPLIST_FILE 直接指我们自己的文件，XcodeGen 不再插手。
     settings:
       base:
+        INFOPLIST_FILE: Yimu/Info.plist
         PRODUCT_BUNDLE_IDENTIFIER: com.localsub.yimu
         PRODUCT_NAME: Yimu
         MARKETING_VERSION: "2.4"

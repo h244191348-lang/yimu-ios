@@ -86,6 +86,22 @@ jobs:
         run: |
           set -o pipefail
           xcodegen generate 2>&1 | tee project.log
+          # XcodeGen 有可能用默认模板覆盖我们自己的 Info.plist。
+          # 一旦被覆盖，ATS 局域网放行和 NSLocalNetworkUsageDescription 就没了，
+          # 装到手机上连台式机都连不上 —— 这里当场发现、当场恢复。
+          if ! grep -q 'NSLocalNetworkUsageDescription' Yimu/Info.plist; then
+            echo "::warning::XcodeGen 覆盖了 Yimu/Info.plist，从仓库恢复"
+            git checkout -- Yimu/Info.plist
+          fi
+          if ! grep -q 'NSAppTransportSecurity' Yimu/Info.plist; then
+            echo "::error::Yimu/Info.plist 不对（缺 ATS），中止构建"
+            exit 1
+          fi
+          grep -q 'NSLocalNetworkUsageDescription' Yimu/Info.plist || {
+            echo "::error::Yimu/Info.plist 缺 NSLocalNetworkUsageDescription，中止构建"
+            exit 1
+          }
+          echo "Info.plist 检查通过"
           ls -la
           echo '--- 工程里的 target 与 scheme ---'
           xcodebuild -list -project Yimu.xcodeproj
@@ -147,6 +163,19 @@ jobs:
           if unzip -l "$IPA" | grep -q "_CodeSignature"; then
             echo "还有签名残留，应清掉"; exit 1
           fi
+          # 成品 Info.plist 的关键键必须都在，缺一个这个包就装上不能用
+          echo "--- 成品 Info.plist 关键键 ---"
+          rm -rf plistcheck && mkdir -p plistcheck
+          unzip -q "$IPA" "Payload/Yimu.app/Info.plist" -d plistcheck
+          plutil -p plistcheck/Payload/Yimu.app/Info.plist > plist.txt
+          for key in NSAppTransportSecurity NSLocalNetworkUsageDescription CFBundleDisplayName UISupportedInterfaceOrientations; do
+            if grep -q "$key" plist.txt; then
+              echo "  有 $key"
+            else
+              echo "::error::成品 Info.plist 缺 $key，这个包不能用"
+              exit 1
+            fi
+          done
           echo "结构校验通过"
 
       - name: 上传 ipa
