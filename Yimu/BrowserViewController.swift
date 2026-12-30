@@ -9,13 +9,6 @@
 import UIKit
 import WebKit
 
-struct Caption {
-    let start: Double
-    let end: Double
-    let zh: String
-    let src: String
-}
-
 @MainActor
 final class BrowserViewController: UIViewController {
 
@@ -29,6 +22,7 @@ final class BrowserViewController: UIViewController {
     private let captionBox = UIView()
     private let captionZh = UILabel()
     private let captionSrc = UILabel()
+    private var captionStack: UIStackView?
 
     private var worker: Task<Void, Never>?
     private var workerToken = 0
@@ -76,6 +70,8 @@ final class BrowserViewController: UIViewController {
         super.viewDidLoad()
         title = "译幕"
         view.backgroundColor = UIColor(red: 0.05, green: 0.10, blue: 0.12, alpha: 1)
+        // 2.9/2.10 遗留在临时目录里的下载文件，清掉，别白占手机空间
+        LibraryPaths.cleanupTemp()
 
         if !overlayScript.isEmpty {
             let source = WKUserScript(source: overlayScript, injectionTime: .atDocumentEnd, forMainFrameOnly: false)
@@ -131,6 +127,7 @@ final class BrowserViewController: UIViewController {
         setupCaptionBox()
 
         navigationItem.rightBarButtonItems = [
+            UIBarButtonItem(image: UIImage(systemName: "folder"), style: .plain, target: self, action: #selector(openLibrary)),
             UIBarButtonItem(title: "译幕", style: .done, target: self, action: #selector(toggleTranslate)),
             UIBarButtonItem(image: UIImage(systemName: "gearshape"), style: .plain, target: self, action: #selector(openSettings))
         ]
@@ -147,7 +144,8 @@ final class BrowserViewController: UIViewController {
         captionBox.backgroundColor = UIColor(red: 0, green: 0, blue: 0, alpha: 0.62)
         captionBox.layer.cornerRadius = 10
         captionBox.isHidden = true
-        captionBox.translatesAutoresizingMaskIntoConstraints = false
+        // 字幕条要跟着视频画面摆位置，所以用 frame 摆，不用约束
+        captionBox.translatesAutoresizingMaskIntoConstraints = true
 
         captionZh.textColor = .white
         captionZh.font = UIFont.systemFont(ofSize: 19, weight: .semibold)
@@ -165,16 +163,16 @@ final class BrowserViewController: UIViewController {
         stack.translatesAutoresizingMaskIntoConstraints = false
         captionBox.addSubview(stack)
         view.addSubview(captionBox)
+        captionStack = stack
 
         NSLayoutConstraint.activate([
             stack.topAnchor.constraint(equalTo: captionBox.topAnchor, constant: 8),
             stack.bottomAnchor.constraint(equalTo: captionBox.bottomAnchor, constant: -8),
             stack.leadingAnchor.constraint(equalTo: captionBox.leadingAnchor, constant: 12),
-            stack.trailingAnchor.constraint(equalTo: captionBox.trailingAnchor, constant: -12),
-            captionBox.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
-            captionBox.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
-            captionBox.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -10)
+            stack.trailingAnchor.constraint(equalTo: captionBox.trailingAnchor, constant: -12)
         ])
+        // 初始先缩在角落，等知道视频在哪儿再挪到画面下面
+        captionBox.frame = CGRect(x: 12, y: 0, width: 1, height: 58)
     }
 
     /// 按画面当前时间挑一条字幕，画到原生字幕条上
@@ -185,18 +183,71 @@ final class BrowserViewController: UIViewController {
             break
         }
         if hit == nil {
-            for cue in cues where now >= cue.start - 8 && now <= cue.end + 12 {
-                hit = cue
+            // 没有正好覆盖当前时间的那条，就显示「已经开口」的最新一条。
+            // 绝不能拿还没说到的那条：画面一暂停，字幕就会一直往前跳，看着跟画面对不上。
+            var best: Caption? = nil
+            for cue in cues where cue.start <= now && now - cue.end <= 15 {
+                if best == nil || cue.start > best!.start { best = cue }
             }
+            hit = best
         }
         if let cue = hit {
             captionZh.text = cue.zh
             captionSrc.text = cue.src
             captionSrc.isHidden = cue.src.isEmpty
-            captionBox.isHidden = false
-        } else {
-            captionBox.isHidden = true
         }
+        placeCaptionBox(hasCue: hit != nil)
+    }
+
+    /// 原生字幕条贴在视频画面正下方，不是屏幕最底下。
+    /// 页面里那层字幕盖已经压在画面上了，就别再画一条，免得两条叠在一起。
+    private func placeCaptionBox(hasCue: Bool) {
+        guard hasCue else {
+            captionBox.isHidden = true
+            return
+        }
+        Task { @MainActor in
+            let state = await pageState()
+            if let visible = state["overlayVisible"] as? Bool, visible {
+                captionBox.isHidden = true
+                return
+            }
+            captionBox.isHidden = false
+            let webOrigin = webView.convert(webView.bounds, to: view)
+            let scale = webView.page.scaleFactor
+            var rect = CGRect.zero
+            if let arr = state["videoRect"] as? [Any], arr.count >= 4 {
+                let x = (arr[0] as? NSNumber)?.doubleValue ?? 0
+                let y = (arr[1] as? NSNumber)?.doubleValue ?? 0
+                let w = (arr[2] as? NSNumber)?.doubleValue ?? 0
+                let h = (arr[3] as? NSNumber)?.doubleValue ?? 0
+                rect = CGRect(x: webOrigin.minX + CGFloat(x) * scale,
+                              y: webOrigin.minY + CGFloat(y) * scale,
+                              width: CGFloat(w) * scale,
+                              height: CGFloat(h) * scale)
+            }
+            let boxH: CGFloat = 58
+            if rect.width < 60 || rect.height < 20 {
+                // 拿不到视频位置就退回屏幕底部
+                captionBox.frame = CGRect(x: 12,
+                                          y: max(webOrigin.minY, view.bounds.height - boxH - 12),
+                                          width: max(120, view.bounds.width - 24),
+                                          height: boxH)
+            } else {
+                let top = min(max(webOrigin.minY, rect.maxY - boxH),
+                              view.bounds.height - boxH - 6)
+                captionBox.frame = CGRect(x: rect.minX, y: top,
+                                          width: max(120, rect.width), height: boxH)
+            }
+        }
+    }
+
+    /// 问页面：视频在哪儿、字幕盖画出来没有
+    private func pageState() async -> [String: Any] {
+        let script = "window.__yimu && window.__yimu.state ? window.__yimu.state() : null"
+        guard let value = try? await webView.evaluateJavaScript(script),
+              let object = value as? [String: Any] else { return [:] }
+        return object
     }
 
     // MARK: - 页面
@@ -460,45 +511,73 @@ final class BrowserViewController: UIViewController {
                           "cookies": cookieHeader,
                           "kind": info.kind])
 
-        // 整份只下一次：这个站的 MP4 索引（moov）在文件末尾，
-        // 只下一段是解不出来的，必须整份拿下来才能解码。
-        // 2.9 在这里出了个 bug：下完又接着下，文件被追加成两倍还停不下来。
-        let dir = FileManager.default.temporaryDirectory
-        // 上次没清干净的先删掉，别在手机里攒几百 MB
-        for old in (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [] {
-            if old.lastPathComponent.hasPrefix("yimu-full-") || old.lastPathComponent.hasPrefix("yimu-stream-") {
-                try? FileManager.default.removeItem(at: old)
-            }
-        }
-        let target = dir.appendingPathComponent("yimu-full-\(Int(Date().timeIntervalSince1970)).mp4")
-        FileManager.default.createFile(atPath: target.path, contents: nil)
-        let chunk: Int64 = 4 * 1024 * 1024
+        // 同一个视频（直链 path 相同，token 每次都不一样）已经下过就复用，
+        // 别在手机里攒两份 45 MB。
+        let path = info.url.path
+        let title = await pageTitle()
+        var entry = VideoLibrary.shared.entry(matchingPath: path)
+        let target: URL
         var downloaded: Int64 = 0
         var total: Int64 = 0
 
+        if var existing = entry {
+            target = existing.videoURL
+            downloaded = existing.byteSize
+            total = existing.byteSize
+            existing.cues = []
+            existing.subtitleEnd = 0
+            VideoLibrary.shared.update(existing)
+            entry = existing
+            statusLabel.text = "本地已有这个视频，直接开始翻译…"
+            Diagnostics.send(["stage": "reuse-local", "id": existing.id, "bytes": downloaded])
+        } else {
+            // 2.11：文件不再落在临时目录，改落片库 —— 用户要自己决定保存还是删除
+            LibraryPaths.ensure()
+            let name = "\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(6)).mp4"
+            let file = LibraryPaths.video.appendingPathComponent(name)
+            FileManager.default.createFile(atPath: file.path, contents: nil)
+            target = file
+        }
+        let chunk: Int64 = 4 * 1024 * 1024
+
         do {
-            let handle = try FileHandle(forWritingTo: target)
-            while !Task.isCancelled {
-                let result = try await MediaDownloader.fetch(url: info.url, cookies: cookies,
-                                                            referer: identity.referer,
-                                                            userAgent: identity.userAgent,
-                                                            range: downloaded...(downloaded + chunk - 1))
-                if result.data.isEmpty { break }
-                try handle.write(contentsOf: result.data)
-                downloaded += Int64(result.data.count)
-                downloadBytes = downloaded
-                if let t = result.totalLength, t > 0 { total = t }
-                statusLabel.text = "正在下载 \(Int(downloaded / 1024 / 1024)) MB / \(Int(total / 1024 / 1024)) MB"
-                Diagnostics.send(["stage": "download-chunk",
-                                  "status": result.status,
-                                  "bytes": result.data.count,
-                                  "total": total,
-                                  "downloaded": downloaded])
-                if total > 0 && downloaded >= total { break }
-                if result.data.count < Int(chunk) { break }
+            if entry == nil {
+                // 整份只下一次。2.9 在这里出过一个 bug：下完又接着下，
+                // 文件被追加成两倍还停不下来。
+                let handle = try FileHandle(forWritingTo: target)
+                while !Task.isCancelled {
+                    let result = try await MediaDownloader.fetch(url: info.url, cookies: cookies,
+                                                                referer: identity.referer,
+                                                                userAgent: identity.userAgent,
+                                                                range: downloaded...(downloaded + chunk - 1))
+                    if result.data.isEmpty { break }
+                    try handle.write(contentsOf: result.data)
+                    downloaded += Int64(result.data.count)
+                    downloadBytes = downloaded
+                    if let t = result.totalLength, t > 0 { total = t }
+                    statusLabel.text = "正在下载 \(Int(downloaded / 1024 / 1024)) MB / \(Int(total / 1024 / 1024)) MB"
+                    Diagnostics.send(["stage": "download-chunk",
+                                      "status": result.status,
+                                      "bytes": result.data.count,
+                                      "total": total,
+                                      "downloaded": downloaded])
+                    if total > 0 && downloaded >= total { break }
+                    if result.data.count < Int(chunk) { break }
+                }
+                try handle.close()
+                Diagnostics.send(["stage": "download-done", "bytes": downloaded, "total": total])
+
+                // 下完了登记进片库
+                let attrs = FileManager.default.attributesOfItem(atPath: target.path)
+                let size = (attrs[.size] as? NSNumber)?.int64Value ?? downloaded
+                entry = VideoLibrary.shared.register(title: title,
+                                                     sourceURL: info.url.absoluteString,
+                                                     sourcePath: path,
+                                                     fileName: target.lastPathComponent,
+                                                     byteSize: size,
+                                                     duration: info.duration)
+                statusLabel.text = "已下载 \(Int(size / 1024 / 1024)) MB · 点右上角文件夹可导出带字幕的成品"
             }
-            try handle.close()
-            Diagnostics.send(["stage": "download-done", "bytes": downloaded, "total": total])
 
             // 边看边解：按视频当前播放位置往后解。
             // 字幕时间就是文件里的时间，也就是画面时间 —— 严格对齐，不追不赶。
@@ -578,6 +657,7 @@ final class BrowserViewController: UIViewController {
                             }
                         }
                         await pushCues()
+                        syncLibrary(entry)
                         statusLabel.text = "画面 \(Int(now)) 秒 · 解到 \(Int(downloadDecodeUntil)) 秒 · 送了 \(downloadSent) 段 · 出 \(downloadSegments) 句"
                     }
                     Diagnostics.send(["stage": "decode-progress", "now": now,
@@ -586,18 +666,42 @@ final class BrowserViewController: UIViewController {
                 }
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
             }
+            syncLibrary(entry)
         } catch {
             if Task.isCancelled || isCancellation(error) { return }
             let detail = describe(error)
             statusLabel.text = "取音轨失败：\(detail)\n源=\(info.kind) \(info.url.absoluteString)"
             Diagnostics.send(["stage": "download-error", "error": detail,
                               "mediaURL": info.url.absoluteString, "downloaded": downloaded])
+            syncLibrary(entry)
         }
-        // 视频文件只留在手机本地，用完删掉
-        try? FileManager.default.removeItem(at: target)
+        // 2.11：视频文件留在片库里，删不删由用户自己决定
+    }
+
+    // MARK: - 片库
+
+    /// 右上角那个文件夹：看下载过的视频，导出带字幕的成品，删掉不要的
+    @objc private func openLibrary() {
+        let nav = UINavigationController(rootViewController: LibraryViewController())
+        present(nav, animated: true)
+    }
+
+    /// 已经译出来的字幕写回片库（退出 App 再进来还在）
+    private func syncLibrary(_ entry: LibraryEntry?) {
+        guard var e = entry else { return }
+        e.cues = cues
+        e.subtitleEnd = cues.map { $0.end }.max() ?? 0
+        VideoLibrary.shared.update(e)
     }
 
     // MARK: - 页面信息
+
+    private func pageTitle() async -> String {
+        let script = "document.title || ''"
+        guard let value = try? await webView.evaluateJavaScript(script),
+              let text = value as? String else { return "" }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     private func videoInfo() async -> (url: URL, time: Double, duration: Double, kind: String, playing: Bool)? {
         let script = "(function(){var v=window.__yimu;if(!v||!v.attach())return null;var u=v.videoURL();if(!u)return null;return {url:u,time:v.currentTime(),duration:v.duration(),kind:(v.sourceKind?v.sourceKind():''),playing:(v.playing?v.playing():false)};})()"

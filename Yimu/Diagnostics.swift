@@ -18,7 +18,7 @@ enum Diagnostics {
     static func send(_ payload: [String: Any]) {
         var body = payload
         body["app"] = "译幕"
-        body["version"] = "2.10"
+        body["version"] = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
         body["at"] = ISO8601DateFormatter().string(from: Date())
         let clean = sanitize(body)
         guard let data = try? JSONSerialization.data(withJSONObject: clean),

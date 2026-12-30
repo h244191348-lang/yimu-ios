@@ -26,10 +26,11 @@
   const style = document.createElement('style');
   style.id = 'yimu-style';
   style.textContent = `
-    #yimu-overlay{position:absolute;left:0;right:0;bottom:0;z-index:2147483640;padding:10px 14px;
+    #yimu-overlay{position:fixed;left:0;top:0;width:100%;z-index:2147483646;padding:10px 14px;
       text-align:center;pointer-events:none;font-family:-apple-system,BlinkMacSystemFont,sans-serif;
       background:linear-gradient(to top,rgba(0,0,0,.88),rgba(0,0,0,.55) 70%,rgba(0,0,0,0));
-      transition:opacity .18s;opacity:0;box-sizing:border-box}
+      transition:opacity .18s;opacity:0;box-sizing:border-box;visibility:hidden}
+    #yimu-fs-mask{position:fixed;left:0;top:0;width:100vw;height:100vh;background:#000;z-index:2147483643}
     #yimu-overlay .yimu-zh{font-size:clamp(18px,4.6vw,30px);font-weight:650;line-height:1.42;
       color:#fff;text-shadow:0 1px 5px rgba(0,0,0,.95);word-break:break-word}
     #yimu-overlay .yimu-src{font-size:14px;line-height:1.4;color:#d8e6e8;margin-top:3px;
@@ -70,39 +71,121 @@
     return best;
   }
 
-  function host() {
-    const parent = video.parentElement;
-    if (!parent) return null;
-    const cs = getComputedStyle(parent);
-    if (cs.position === 'static') parent.style.position = 'relative';
-    return parent;
-  }
-
   function ensureOverlay() {
     if (overlay && overlay.isConnected) return overlay;
-    const parent = host();
-    if (!parent) return null;
+    if (!document.body) return null;
     overlay = document.createElement('div');
     overlay.id = 'yimu-overlay';
     overlay.innerHTML = '<div class="yimu-zh"></div><div class="yimu-src"></div>';
-    parent.appendChild(overlay);
+    // 挂到 body 上：position:fixed 才是相对视口。
+    // 挂在视频的容器里，会被页面里的 transform / overflow 裁掉，字幕就跑到页面别处去了。
+    document.body.appendChild(overlay);
     return overlay;
   }
 
-  // 覆盖层跟着视频走，顺便按当前播放位置刷新字幕
+  // 字幕盖贴着视频画面走：每帧按视频在视口里的位置更新
   function follow() {
     if (video && video.isConnected) {
       const r = video.getBoundingClientRect();
-      const p = overlay && overlay.parentElement;
-      if (p && overlay) {
-        const pr = p.getBoundingClientRect();
-        const top = r.top - pr.top + r.height - overlay.offsetHeight;
-        overlay.style.top = Math.max(0, top) + 'px';
-        overlay.style.bottom = 'auto';
+      const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+      const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+      const el = ensureOverlay();
+      if (el) {
+        const h = el.offsetHeight || 70;
+        const inView = r.width > 1 && r.height > 1 && r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw;
+        const left = Math.max(0, Math.min(r.left, Math.max(0, vw - 1)));
+        const width = Math.max(80, Math.min(r.width, Math.max(80, vw - left)));
+        el.style.left = left + 'px';
+        el.style.width = width + 'px';
+        el.style.top = Math.max(0, Math.min(r.bottom - h, Math.max(0, vh - h))) + 'px';
+        el.style.visibility = inView ? 'visible' : 'hidden';
       }
       paint();
     }
     requestAnimationFrame(follow);
+  }
+
+  // ================= 网页内自己放大 =================
+  // iOS 一旦把视频交给系统播放器，整个网页（包括字幕盖）都被盖住，字幕就没了。
+  // 所以我们自己放大：视频铺满视口，字幕盖照样压在它上面。
+  let fsHome = null, fsNext = null, fsOn = false;
+
+  function cssFullscreen(on) {
+    if (!video) return;
+    if (on) {
+      if (fsOn) return;
+      fsOn = true;
+      fsHome = video.parentElement;
+      fsNext = video.nextSibling;
+      const st = video.style;
+      st.setProperty('position', 'fixed');
+      st.setProperty('left', '0');
+      st.setProperty('top', '0');
+      st.setProperty('width', '100vw');
+      st.setProperty('height', '100vh');
+      st.setProperty('object-fit', 'contain');
+      st.setProperty('background', '#000');
+      st.setProperty('z-index', '2147483644');
+      st.setProperty('margin', '0');
+      document.body.appendChild(video);
+      let mask = document.getElementById('yimu-fs-mask');
+      if (!mask) {
+        mask = document.createElement('div');
+        mask.id = 'yimu-fs-mask';
+        document.body.appendChild(mask);
+      }
+      document.documentElement.style.setProperty('overflow', 'hidden');
+      try { const p = video.play(); if (p && p.catch) p.catch(function () {}); } catch (e) {}
+      try { document.dispatchEvent(new Event('fullscreenchange')); } catch (e) {}
+    } else {
+      if (!fsOn) return;
+      fsOn = false;
+      const st = video.style;
+      st.removeProperty('position'); st.removeProperty('left'); st.removeProperty('top');
+      st.removeProperty('width'); st.removeProperty('height'); st.removeProperty('object-fit');
+      st.removeProperty('background'); st.removeProperty('z-index'); st.removeProperty('margin');
+      if (fsHome) {
+        try { fsHome.insertBefore(video, fsNext); } catch (e) { document.body.appendChild(video); }
+      }
+      const mask = document.getElementById('yimu-fs-mask');
+      if (mask) mask.remove();
+      document.documentElement.style.removeProperty('overflow');
+      try { document.dispatchEvent(new Event('fullscreenchange')); } catch (e) {}
+    }
+  }
+
+  // 拦下 iOS 的原生全屏，改成网页内自己放大。
+  // 原生全屏一开始，网页就被系统播放器盖住了 —— 那时字幕怎么画都没用。
+  function hijackFullscreen() {
+    const proto = window.HTMLVideoElement && window.HTMLVideoElement.prototype;
+    if (!proto) return;
+    if (!proto.__yimuFsHijack) {
+      proto.__yimuFsHijack = true;
+      if (proto.webkitEnterFullscreen) {
+        proto.webkitEnterFullscreen = function () { cssFullscreen(true); };
+      }
+      if (proto.requestFullscreen) {
+        proto.requestFullscreen = function () { cssFullscreen(true); return Promise.resolve(); };
+      }
+      if (proto.exitFullscreen) {
+        const realExit = proto.exitFullscreen;
+        proto.exitFullscreen = function () {
+          cssFullscreen(false);
+          try { return realExit.call(this); } catch (e) { return Promise.resolve(); }
+        };
+      }
+      if (proto.webkitExitFullscreen) {
+        const realWebkitExit = proto.webkitExitFullscreen;
+        proto.webkitExitFullscreen = function () {
+          cssFullscreen(false);
+          try { return realWebkitExit.call(this); } catch (e) {}
+        };
+      }
+    }
+    if (video) {
+      try { video.webkitEnterFullscreen = function () { cssFullscreen(true); }; } catch (e) {}
+      try { video.requestFullscreen = function () { cssFullscreen(true); return Promise.resolve(); }; } catch (e) {}
+    }
   }
 
   function stamp(t) {
@@ -147,9 +230,15 @@
     let hit = cues.find(c => now >= c.s && now < c.e);
     if (!hit) {
       // 识别翻译比画面慢几秒的时候，退一步：
-      // 找离当前时间最近的那条，别让字幕整个不出现。
-      const near = cues.filter(c => now >= c.s - 8 && now <= c.e + 12);
-      hit = near.length ? near[near.length - 1] : null;
+      // 只显示「已经开口」的那一条里最新的。
+      // 绝不能拿还没说到的那一条 —— 画面一暂停，字幕就还在往前跳，看着跟画面对不上。
+      let best = null;
+      for (const c of cues) {
+        if (c.s <= now && now - c.e <= 15) {
+          if (!best || c.s > best.s) best = c;
+        }
+      }
+      hit = best;
     }
     const el = ensureOverlay();
     if (!el) return;
@@ -175,10 +264,24 @@
     overlay = null;
     ensureOverlay();
     rebuildTrack();
-    // iOS 接管视频时系统字幕条会盖住页面盖层，字幕轨改成 showing 顶上
+    hijackFullscreen();
+    // 视频不在当前视口里就滚过去，省得用户自己找
+    try {
+      const vr = video.getBoundingClientRect();
+      const vh = window.innerHeight || 0;
+      if (vr.bottom <= 0 || vr.top >= vh) {
+        video.scrollIntoView({ block: 'center', inline: 'center' });
+      }
+    } catch (e) {}
+    // 原生全屏：网页会被系统播放器整个盖住，字幕就没了。
+    // 马上退出来，改成网页内自己放大。
     video.addEventListener('webkitbeginfullscreen', () => {
-      try { if (track && track.track) track.track.mode = 'showing'; } catch (e) {}
-      if (overlay) overlay.style.opacity = '0';
+      try { if (track && track.track) track.track.mode = 'hidden'; } catch (e) {}
+      try { if (video.webkitExitFullscreen) video.webkitExitFullscreen(); } catch (e) {}
+      setTimeout(() => {
+        try { if (video.webkitExitFullscreen) video.webkitExitFullscreen(); } catch (e) {}
+        cssFullscreen(true);
+      }, 180);
     });
     video.addEventListener('webkitendfullscreen', () => {
       try { if (track && track.track) track.track.mode = 'hidden'; } catch (e) {}
@@ -532,6 +635,19 @@
       videoTime: video ? video.currentTime : 0,
       videoDuration: video ? video.duration : 0,
       videoRect: rectOf(video),
+      // 视频到底在不在眼前：不在的话用户看的是系统播放器，网页这一层等于被盖住了
+      scrollY: Math.round(window.scrollY || 0),
+      innerW: Math.round(window.innerWidth || 0),
+      innerH: Math.round(window.innerHeight || 0),
+      docH: document.documentElement ? document.documentElement.scrollHeight : 0,
+      cssFs: fsOn,
+      nativeFs: !!document.fullscreenElement,
+      videoVisible: video ? (function () {
+        const r = video.getBoundingClientRect();
+        const vh = window.innerHeight || 0;
+        return r.bottom > 0 && r.top < vh && r.width > 1 && r.height > 1;
+      })() : false,
+      allVideos: Array.from(document.querySelectorAll('video')).map(function (v) { return rectOf(v); }),
       // 字幕层：到底有没有画出来
       cueCount: cues.length,
       overlayExists: !!overlay,
@@ -547,6 +663,21 @@
 
   window[MARK] = {
     attach,
+    cssFullscreen,
+    // 原生侧问：字幕盖此刻在不在画面上、视频在不在眼前
+    state() {
+      const visible = video ? (function () {
+        const r = video.getBoundingClientRect();
+        const vh = window.innerHeight || 0;
+        return r.bottom > 0 && r.top < vh && r.width > 1 && r.height > 1;
+      })() : false;
+      return {
+        videoRect: rectOf(video),
+        overlayVisible: !!(overlay && overlay.style.visibility !== 'hidden' && overlay.style.opacity !== '0'),
+        cssFullscreen: fsOn,
+        videoVisible: visible
+      };
+    },
     videoURL() {
       if (!video) return null;
       const raw = video.currentSrc || video.src;
