@@ -69,7 +69,7 @@ final class BrowserViewController: UIViewController {
         statusLabel.textColor = UIColor(red: 0.65, green: 0.80, blue: 0.82, alpha: 1)
         statusLabel.font = UIFont.systemFont(ofSize: 12)
         statusLabel.text = "打开视频页，点右上角「译幕」开始"
-        statusLabel.numberOfLines = 1
+        statusLabel.numberOfLines = 3
 
         let stack = UIStackView(arrangedSubviews: [addressField, go])
         stack.axis = .horizontal
@@ -178,8 +178,10 @@ final class BrowserViewController: UIViewController {
                 let end = info.duration > 0 ? min(info.duration, from + AudioExtractor.blockSeconds) : from + AudioExtractor.blockSeconds
                 if end - from >= 1 {
                     preparedUntil = end
+                    var stage = "取音轨"
                     do {
                         let segments = try await AudioExtractor.segments(url: info.url, from: from, seconds: end - from, cookies: cookies)
+                        stage = "送台式机"
                         for segment in segments {
                             if Task.isCancelled { return }
                             let result = try await DesktopClient.shared.speech(pcm: segment.pcm, lang: language)
@@ -191,7 +193,16 @@ final class BrowserViewController: UIViewController {
                     } catch {
                         // 取消是用户自己按了停止，不该当成错误显示出来
                         if Task.isCancelled || isCancellation(error) { break }
-                        statusLabel.text = describe(error)
+                        let detail = describe(error)
+                        if stage == "取音轨" {
+                            statusLabel.text = "取音轨失败：\(detail)\n这个站的视频源可能是 HLS／加密／防盗链，App 读不到音轨（换普通 MP4 直链，或改走 Hearvia 那条路）"
+                        } else {
+                            statusLabel.text = "\(stage)失败：\(detail)"
+                        }
+                        NSLog("[Yimu] stage=%@ error=%@ domain=%@ code=%d url=%@ kind=%@",
+                              stage, String(describing: error),
+                              (error as NSError).domain, (error as NSError).code,
+                              info.url.absoluteString, info.kind)
                         try? await Task.sleep(nanoseconds: 2_000_000_000)
                     }
                 }
@@ -231,8 +242,11 @@ final class BrowserViewController: UIViewController {
     }
 
     /// 把错误翻成一句用户看得懂、知道下一步该干什么的话。
+    /// 末尾带 domain/code，因为「操作已停止」这种系统文案说不清到底是谁取消的。
     private func describe(_ error: Error) -> String {
-        if error is CancellationError { return "已停止" }
+        let ns = error as NSError
+        let tail = "（\(ns.domain) \(ns.code)）"
+        if error is CancellationError { return "已停止 \(tail)" }
         if let desktop = error as? DesktopError {
             if case let .http(code, _) = desktop {
                 switch code {
@@ -242,21 +256,21 @@ final class BrowserViewController: UIViewController {
                 default: break
                 }
             }
-            return desktop.errorDescription ?? "台式机出错了"
+            return (desktop.errorDescription ?? "台式机出错了") + tail
         }
         if let urlError = error as? URLError {
             switch urlError.code {
-            case .cancelled: return "已停止"
+            case .cancelled: return "请求被系统取消了 \(tail)"
             case .notConnectedToInternet: return "手机没联网，或者连的不是家里那个 Wi-Fi"
             case .cannotFindHost: return "台式机地址写错了：点右上角齿轮改一下"
             case .cannotConnectToHost: return "连不上台式机：确认 2.2 开着「开启手机连接」，且两台机器同一个 Wi-Fi"
             case .timedOut: return "台式机一直没回话，识别可能超时了"
             case .networkConnectionLost: return "和台式机的连接断了"
             case .dataNotAllowed: return "系统拦了局域网请求：设置 → 隐私与安全性 → 本地网络"
-            default: return "网络错误：\(urlError.localizedDescription)"
+            default: return "网络错误：\(urlError.localizedDescription) \(tail)"
             }
         }
-        return "出错了：\(error.localizedDescription)"
+        return "出错了：\(error.localizedDescription) \(tail)"
     }
 
     private func currentTime() async -> Double {
@@ -309,6 +323,27 @@ final class BrowserViewController: UIViewController {
         })
         alert.addAction(UIAlertAction(title: "保存", style: .default) { [weak self] _ in
             self?.savePairing(from: alert)
+        })
+        alert.addAction(UIAlertAction(title: "诊断", style: .default) { [weak self] _ in
+            Task { [weak self] in
+                guard let self = self else { return }
+                var lines: [String] = []
+                do {
+                    let ok = try await DesktopClient.shared.check()
+                    lines.append(ok ? "台式机：连上了" : "台式机：密钥不被接受")
+                } catch {
+                    lines.append("台式机：" + self.describe(error))
+                }
+                if let info = await self.videoInfo() {
+                    lines.append("视频源：\(info.kind) 播放中=\(info.playing)")
+                    lines.append("直链：\(info.url.absoluteString)")
+                } else {
+                    lines.append("页面里没找到能翻译的视频")
+                }
+                let text = lines.joined(separator: "  |  ")
+                self.statusLabel.text = text
+                NSLog("[Yimu] diag: %@", text)
+            }
         })
         alert.addAction(UIAlertAction(title: "取消", style: .cancel))
         present(alert, animated: true)
