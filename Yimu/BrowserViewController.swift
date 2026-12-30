@@ -574,7 +574,7 @@ final class BrowserViewController: UIViewController {
                                 Diagnostics.send(["stage": "speech-error",
                                                   "index": index,
                                                   "seconds": seconds,
-                                                  "error": describe(error)})
+                                                  "error": describe(error)])
                             }
                         }
                         await pushCues()
