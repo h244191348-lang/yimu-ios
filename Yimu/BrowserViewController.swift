@@ -1,5 +1,10 @@
 // 译幕 App 的浏览器：像 WatchTranslate 那样，在原网页的视频上叠加翻译字幕。
-// 浏览器只负责放画面和显示字幕；音频由原生侧从视频直链读出，送到台式机识别翻译。
+//
+// 两条取音轨的路子：
+//   A 页面内收音（2.8 起的主路）：页面里的 video 正在播，用 Web Audio 把正在播的
+//     音频取出来交回原生。不用下载视频文件，防盗链/403/blob 全绕开。
+//   B 原生拉流（兜底）：直接用 AVURLAsset 去读视频直链的音轨。
+//     只在页面内收音起不来时用，普通 MP4 直链的站也能走通。
 import UIKit
 import WebKit
 
@@ -17,6 +22,7 @@ final class BrowserViewController: UIViewController {
     private let addressField = UITextField()
     private let statusLabel = UILabel()
     private let overlayScript: String
+    private let bridge = TapBridge()
 
     private var worker: Task<Void, Never>?
     private var workerToken = 0
@@ -25,16 +31,29 @@ final class BrowserViewController: UIViewController {
     private var language = "en"
     private var translating = false
 
+    // 页面内收音的流水线
+    private var tapMode = false
+    private var tapQueue: [(pcm: Data, time: Double)] = []
+    private var tapBusy = false
+    private var tapSent = 0
+    private var tapLastSound = Date()
+    private var tapWait: CheckedContinuation<String, Never>?
+    private var tapPendingState: String?
+
     init() {
         let config = WKWebViewConfiguration()
         config.mediaTypesRequiringUserActionForPlayback = []
         config.allowsInlineMediaPlayback = true
         config.websiteDataStore = .default()
+        // 页面里的声音由我们自己管，别让系统静音开关把它掐掉
+        config.mediaPlaybackRequiresUserAction = false
         let script = (Bundle.main.url(forResource: "yimu-overlay", withExtension: "js"))
             .flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
         overlayScript = script
         webView = WKWebView(frame: .zero, configuration: config)
         super.init(nibName: nil, bundle: nil)
+        bridge.owner = self
+        webView.configuration.userContentController.add(bridge, name: "yimu")
     }
 
     required init?(coder: NSCoder) { fatalError("不用") }
@@ -130,6 +149,7 @@ final class BrowserViewController: UIViewController {
             workerToken += 1              // 旧任务结束时不要把状态改回去
             worker?.cancel()
             worker = nil
+            stopTap()
             statusLabel.text = "已停止，字幕保留"
             return
         }
@@ -146,12 +166,146 @@ final class BrowserViewController: UIViewController {
     }
 
     private func run() async {
+        cues = []
+        // 主路：页面内收音
+        let mode = await startTap()
+        if mode == "running" {
+            tapMode = true
+            statusLabel.text = "页面内收音已开，等第一段声音…"
+            await tapWatch()
+            return
+        }
+        tapMode = false
+        // 兜底：原生拉流
+        await runNative()
+    }
+
+    // MARK: - 主路：页面内收音
+
+    /// 让页面把正在播的声音交回来。
+    /// 返回 "running" / "failed" / "no-video" / "not-supported"
+    private func startTap() async -> String {
+        tapPendingState = nil
+        let script = "(function(){try{return (window.__yimu&&window.__yimu.tapStart())||'missing';}catch(e){return 'error';}})()"
+        let now = (try? await webView.evaluateJavaScript(script)) as? String ?? "missing"
+        NSLog("[Yimu] tapStart -> %@", now)
+        if now == "running" { return "running" }
+        if now == "no-video" { return "no-video" }
+        if now == "not-supported" { return "not-supported" }
+        var state = await awaitTapState(seconds: 6)
+        if state == "running" { return "running" }
+        if state == "failed" {
+            // 多半是浏览器要一个用户手势才让收音启动：让用户在页面上碰一下
+            statusLabel.text = "浏览器还没放行收音：在页面上点一下视频让它播起来，我接着收"
+            state = await awaitTapState(seconds: 25)
+            if state == "running" { return "running" }
+        }
+        return "failed"
+    }
+
+    private func stopTap() {
+        tapMode = false
+        tapQueue.removeAll()
+        let script = "window.__yimu && window.__yimu.tapStop()"
+        Task { _ = try? await self.webView.evaluateJavaScript(script) }
+    }
+
+    /// 等页面回一个收音状态（running / failed）
+    private func awaitTapState(seconds: Double) async -> String {
+        if let pending = tapPendingState {
+            tapPendingState = nil
+            return pending
+        }
+        return await withCheckedContinuation { continuation in
+            tapWait = continuation
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                await MainActor.run {
+                    guard let self, let waiter = self.tapWait else { return }
+                    self.tapWait = nil
+                    waiter.resume(returning: "timeout")
+                }
+            }
+        }
+    }
+
+    func receiveTapState(_ state: String, why: String, text: String) {
+        NSLog("[Yimu] tap state=%@ why=%@ text=%@", state, why, text)
+        if let waiter = tapWait {
+            tapWait = nil
+            waiter.resume(returning: state)
+        } else {
+            tapPendingState = state
+        }
+    }
+
+    /// 页面里拖了进度条：旧的音频和画面对不上，丢掉重来
+    func receiveReset() {
+        tapQueue.removeAll()
+        if !cues.isEmpty {
+            cues = []
+            Task { await self.pushCues() }
+        }
+    }
+
+    /// 页面交来一小段音频（16 kHz 单声道 Int16）
+    func receivePCM(_ pcm: Data, at time: Double) {
+        tapLastSound = Date()
+        tapQueue.append((pcm, time))
+        // 落后太多就丢最老的，宁可少翻几句也别字幕越落越远
+        while tapQueue.count > 3 { tapQueue.removeFirst() }
+        pumpTap()
+    }
+
+    private func pumpTap() {
+        guard !tapBusy, let job = tapQueue.first else { return }
+        tapQueue.removeFirst()
+        tapBusy = true
+        Task { [weak self] in
+            guard let self = self else { return }
+            var zh = "", src = ""
+            do {
+                let result = try await DesktopClient.shared.speech(pcm: job.pcm, lang: self.language)
+                zh = result.zh
+                src = result.source
+            } catch {
+                if !self.isCancellation(error) {
+                    NSLog("[Yimu] tap speech failed: %@", String(describing: error))
+                }
+            }
+            self.tapBusy = false
+            if !zh.isEmpty {
+                let span = Double(job.pcm.count / 2) / 16000.0
+                self.cues.append(Caption(start: max(0, job.time - span), end: job.time, zh: zh, src: src))
+                self.tapSent += 1
+                await self.pushCues()
+                self.statusLabel.text = "页面内收音中 · 已翻译 \(self.tapSent) 段"
+            }
+            self.pumpTap()
+        }
+    }
+
+    /// 收音开着的时候，盯一下有没有声音、有没有换视频
+    private func tapWatch() async {
+        while !Task.isCancelled && translating {
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            guard !Task.isCancelled else { return }
+            if tapSent == 0 && Date().timeIntervalSince(tapLastSound) > 8 {
+                statusLabel.text = "还没收到声音：确认视频正在播、声音没静音（手机侧边的静音开关也要关掉）"
+            } else if tapSent > 0 {
+                statusLabel.text = "页面内收音中 · 已翻译 \(tapSent) 段"
+            }
+        }
+    }
+
+    // MARK: - 兜底：原生拉流
+
+    private func runNative() async {
         guard var info = await videoInfo() else {
             statusLabel.text = "没找到能翻译的视频：先在页面上把正片播起来，再点「译幕」"
             translating = false
             return
         }
-        cues = []
         preparedUntil = info.time
         // blob: / 页面内嵌流（MSE）原生侧读不到，只能换路子
         if let scheme = info.url.scheme, scheme != "https" && scheme != "http" {
@@ -354,6 +508,8 @@ final class BrowserViewController: UIViewController {
                 } else {
                     lines.append("页面里没找到能翻译的视频")
                 }
+                let tapState = await self.tapState()
+                lines.append("页面内收音：\(tapState)")
                 let text = lines.joined(separator: "  |  ")
                 self.statusLabel.text = text
                 NSLog("[Yimu] diag: %@", text)
@@ -361,6 +517,12 @@ final class BrowserViewController: UIViewController {
         })
         alert.addAction(UIAlertAction(title: "取消", style: .cancel))
         present(alert, animated: true)
+    }
+
+    private func tapState() async -> String {
+        let script = "window.__yimu ? window.__yimu.tapState() : 'missing'"
+        let value = (try? await webView.evaluateJavaScript(script)) as? String ?? "missing"
+        return value
     }
 
     private func savePairing(from alert: UIAlertController) {
