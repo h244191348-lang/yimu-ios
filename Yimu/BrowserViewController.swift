@@ -464,6 +464,12 @@ final class BrowserViewController: UIViewController {
         // 只下一段是解不出来的，必须整份拿下来才能解码。
         // 2.9 在这里出了个 bug：下完又接着下，文件被追加成两倍还停不下来。
         let dir = FileManager.default.temporaryDirectory
+        // 上次没清干净的先删掉，别在手机里攒几百 MB
+        for old in (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [] {
+            if old.lastPathComponent.hasPrefix("yimu-full-") || old.lastPathComponent.hasPrefix("yimu-stream-") {
+                try? FileManager.default.removeItem(at: old)
+            }
+        }
         let target = dir.appendingPathComponent("yimu-full-\(Int(Date().timeIntervalSince1970)).mp4")
         FileManager.default.createFile(atPath: target.path, contents: nil)
         let chunk: Int64 = 4 * 1024 * 1024
@@ -587,6 +593,8 @@ final class BrowserViewController: UIViewController {
             Diagnostics.send(["stage": "download-error", "error": detail,
                               "mediaURL": info.url.absoluteString, "downloaded": downloaded])
         }
+        // 视频文件只留在手机本地，用完删掉
+        try? FileManager.default.removeItem(at: target)
     }
 
     // MARK: - 页面信息
