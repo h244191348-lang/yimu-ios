@@ -26,6 +26,40 @@ enum DesktopError: LocalizedError {
     }
 }
 
+/// 识别请求的闸门：台式机一次只能识别一段
+///
+/// 台式机里语音引擎和翻译模型共用一把锁，同时只处理一个请求，
+/// 多发过去的会被回一句 429「上一段仍在识别」。
+/// 手机这边原来是一段 3 块 × 2 段 = 6 个请求一起打过去，
+/// 结果 5 个当场被拒（29 段只出 6 句字幕）。
+/// 所以在手机这边也排成队：一次只送一个，认完再送下一个。
+actor SpeechGate {
+    static let shared = SpeechGate()
+
+    private var busy = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    /// 排队等一个位置
+    func wait() async {
+        if !busy {
+            busy = true
+            return
+        }
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            waiters.append(c)
+        }
+    }
+
+    /// 干完了，把位置交给下一个
+    func done() {
+        if waiters.isEmpty {
+            busy = false
+        } else {
+            waiters.removeFirst()
+        }
+    }
+}
+
 final class DesktopClient {
     static let shared = DesktopClient()
 
@@ -54,6 +88,41 @@ final class DesktopClient {
         let (_, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { return false }
         return http.statusCode == 200
+    }
+
+    /// 送一段音频给台式机，返回中文译文（排队 + 遇 429 退避重试）。
+    ///
+    /// 排队是必须的：台式机一次只认一段，并发发过去会被回 429。
+    /// 退避重试是兜底：万一台式机忙不过来，也不该把这一段直接丢掉。
+    func speechQueued(pcm: Data, lang: String) async throws -> DesktopResult {
+        await SpeechGate.shared.wait()
+        do {
+            let r = try await speechWithRetry(pcm: pcm, lang: lang)
+            await SpeechGate.shared.done()
+            return r
+        } catch {
+            await SpeechGate.shared.done()
+            throw error
+        }
+    }
+
+    /// 遇到 429（台式机正忙）就退避后重试，最多 4 次
+    private func speechWithRetry(pcm: Data, lang: String, attempts: Int = 4) async throws -> DesktopResult {
+        var lastError: Error = DesktopError.badReply
+        for attempt in 0..<attempts {
+            do {
+                return try await speech(pcm: pcm, lang: lang)
+            } catch let e as DesktopError {
+                if case .http(let code, _) = e, code == 429 {
+                    lastError = e
+                    let wait = 0.8 * pow(2.0, Double(attempt))
+                    try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+                    continue
+                }
+                throw e
+            }
+        }
+        throw lastError
     }
 
     /// 送一段音频给台式机，返回中文译文。

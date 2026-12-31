@@ -75,6 +75,10 @@ struct Mp4AudioTrack {
     var totalAudioBytes: Int64 = 0
     /// stsd 整盒（原样保留：里面有 AAC 的 AudioSpecificConfig，动了就解不出声音）
     var stsd: Data = Data()
+    /// 整个 moov 盒体（重封装时要在它上面做「只重建采样表、其余原样保留」的手术）
+    var moovBody: Data = Data()
+    /// 音频 trak 盒在 moovBody 里的位置
+    var audioTrakBox: Mp4Box? = nil
 
     struct ByteRange {
         let offset: Int64
@@ -178,6 +182,9 @@ enum Mp4Parser {
                 track.stsd = moovBody.subdata(in: stsdB.start..<(stsdB.start + stsdB.totalSize))
             }
             if track.stsd.isEmpty { throw Mp4Error.missingSampleTable }
+            // 原样留住 moov 和这条音频 trak：重封装时除了采样表，其它盒子都要原封不动搬过去
+            track.moovBody = moovBody
+            track.audioTrakBox = trak
             return track
         }
         throw Mp4Error.noAudioTrack

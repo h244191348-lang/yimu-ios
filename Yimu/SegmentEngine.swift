@@ -244,7 +244,8 @@ final class SegmentEngine {
                 let i = base + offset
                 jobs.append(Task {
                     do {
-                        let r = try await DesktopClient.shared.speech(pcm: pcm, lang: lang)
+                        // 走排队闸门：台式机一次只认一段，并发发过去会被回 429
+                        let r = try await DesktopClient.shared.speechQueued(pcm: pcm, lang: lang)
                         return (i, r, "")
                     } catch {
                         return (i, nil, "\(error)")
