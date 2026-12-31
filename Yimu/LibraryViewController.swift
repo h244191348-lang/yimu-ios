@@ -143,7 +143,7 @@ final class LibraryViewController: UIViewController, UITableViewDataSource, UITa
         vc.player = AVPlayer(playerItem: AVPlayerItem(url: entry.videoURL))
         vc.player?.play()
         vc.update(cues: entry.cues)
-        present(vc, animated: true)
+        presentAfterSheet(vc)
     }
 
     /// 导出带字幕的成品：烧录进画面，再丢给系统分享面板
@@ -152,19 +152,35 @@ final class LibraryViewController: UIViewController, UITableViewDataSource, UITa
             alert("这个视频还没有字幕，导不出带字幕的成品。\n先译一次，字幕出来再来。")
             return
         }
-        busy.show("正在烧录字幕…", in: view)
+        busy.show("正在烧录字幕…（整片要几分钟，别关 App）", in: view)
+        Diagnostics.send(["stage": "export-start", "bytes": entry.byteSize,
+                          "cues": entry.cues.count, "duration": entry.duration])
+        let started = Date()
         Task { [weak self] in
             guard let self = self else { return }
+            // 进度最多每 20% 报一次，别把诊断打爆
+            var lastStep = -1
             do {
                 let product = try await SubtitleExporter.export(video: entry.videoURL,
                                                                  cues: entry.cues,
                                                                  name: entry.productName) { p in
                     self.busy.setProgress(p)
+                    let step = Int(p * 5)
+                    if step != lastStep {
+                        lastStep = step
+                        Diagnostics.send(["stage": "export-progress", "percent": Int(p * 100)])
+                    }
                 }
                 self.busy.hide()
+                let attrs = try? FileManager.default.attributesOfItem(atPath: product.video.path)
+                let outBytes = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+                Diagnostics.send(["stage": "export-done",
+                                  "seconds": Int(Date().timeIntervalSince(started)),
+                                  "videoBytes": outBytes])
                 self.share([product.video, product.srt])
             } catch {
                 self.busy.hide()
+                Diagnostics.send(["stage": "export-error", "error": error.localizedDescription])
                 self.alert(error.localizedDescription)
             }
         }
@@ -205,7 +221,20 @@ final class LibraryViewController: UIViewController, UITableViewDataSource, UITa
             pop.sourceView = view
             pop.sourceRect = CGRect(x: view.bounds.midX, y: view.bounds.midY, width: 1, height: 1)
         }
-        present(sheet, animated: true)
+        presentAfterSheet(sheet)
+    }
+
+    /// 2.26：从操作面板（actionSheet）的回调里直接 present，系统会把它丢掉 ——
+    /// 表现同样是「点了没反应」。统一等面板收起之后再弹。
+    private func presentAfterSheet(_ vc: UIViewController) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+            guard let self = self else { return }
+            if let cur = self.presentedViewController, cur !== vc {
+                cur.dismiss(animated: false) { self.present(vc, animated: true) }
+            } else {
+                self.present(vc, animated: true)
+            }
+        }
     }
 
     private func confirmDelete(_ entry: LibraryEntry) {
@@ -242,7 +271,7 @@ final class LibraryViewController: UIViewController, UITableViewDataSource, UITa
     private func alert(_ message: String) {
         let box = UIAlertController(title: nil, message: message, preferredStyle: .alert)
         box.addAction(UIAlertAction(title: "好", style: .default))
-        present(box, animated: true)
+        presentAfterSheet(box)
     }
 }
 
@@ -276,6 +305,12 @@ private final class BusyView: UIView {
     func show(_ text: String, in parent: UIView) {
         label.text = text
         bar.progress = 0
+        // 2.26：这里以前忘了关 autoresizing。
+        // 开着的时候系统会按当前 frame（0×0）生成隐式约束，
+        // 和下面那四条「撑满父视图」的约束打架，结果遮挡层就是 0×0，
+        // 整个看不见 —— 导出其实在跑（真机日志 21:33:49 有 FigAssetExportSession
+        // + H.264 压缩会话），界面上却一点反应都没有，用户只能认为「点了没反应」。
+        translatesAutoresizingMaskIntoConstraints = false
         parent.addSubview(self)
         NSLayoutConstraint.activate([
             topAnchor.constraint(equalTo: parent.topAnchor),

@@ -211,8 +211,11 @@ enum SubtitleExporter {
         layer.contents = cg
         layer.contentsGravity = .resizeAspect
         layer.contentsScale = 1
+        // 2.26：原来 y = 高度的 4%，那是画面**顶部**；注释和需求都是「贴在画面底部」。
+        // CALayer 默认坐标系原点在左上、y 向下，所以底部要减掉自身高度再留边。
+        let bottomMargin = max(8.0, renderSize.height * 0.04)
         layer.frame = CGRect(x: (renderSize.width - boxSize.width) / 2,
-                             y: max(4, renderSize.height * 0.04),
+                             y: max(4, renderSize.height - boxSize.height - bottomMargin),
                              width: boxSize.width,
                              height: boxSize.height)
 
