@@ -16,10 +16,20 @@ import Foundation
 
 /// 段缓存的落盘格式。跟着片库那条记录走，退出 App 再进来接着做。
 struct SegmentBook: Codable {
+    /// 缓存格式版本。
+    ///
+    /// 2.22 起字幕改成「按句画」（每句带自己的时间戳）；
+    /// 2.19 及以前存下来的是「一整块当一条字幕」，那份时间轴是错的
+    /// （整段话在块开头一起冒出来）。版本对不上就当没有缓存，
+    /// 让它重新识别一遍 —— 总比拿错的时间轴糊弄用户强。
+    var version: Int = SegmentBook.currentVersion
     /// 段号 -> 这一段的字幕。键是字符串（JSON 对象的键只能是字符串）。
     var segments: [String: [Caption]] = [:]
     /// 全片多长（秒），用来算一共有几段
     var duration: Double = 0
+
+    /// 当前缓存格式版本
+    static let currentVersion = 2
 
     /// 缓存文件放在片库的记录目录里，一条视频一个文件
     static func fileURL(for id: String) -> URL {
@@ -31,9 +41,11 @@ struct SegmentBook: Codable {
     }
 
     /// 读回来。读不出来就是没有，当成空的。
+    /// 版本对不上（老格式的缓存）同样当没有 —— 宁可重做，不要错的字幕。
     static func load(for id: String) -> SegmentBook {
         guard let data = try? Data(contentsOf: fileURL(for: id)),
-              let book = try? JSONDecoder().decode(SegmentBook.self, from: data) else {
+              let book = try? JSONDecoder().decode(SegmentBook.self, from: data),
+              book.version == SegmentBook.currentVersion else {
             return SegmentBook()
         }
         return book
