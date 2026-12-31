@@ -50,12 +50,17 @@ actor SpeechGate {
         }
     }
 
-    /// 干完了，把位置交给下一个
+    /// 干完了，把位置交给下一个。
+    ///
+    /// 注意这里**必须 resume**：只把 continuation 从数组里取出来丢掉的话，
+    /// 排在后面的人永远醒不过来 —— 2.18 真机上就是这个坑：
+    /// 第一个识别请求成功后整条段循环就卡死，字幕一直停在 0 句。
     func done() {
         if waiters.isEmpty {
             busy = false
         } else {
-            waiters.removeFirst()
+            let next = waiters.removeFirst()
+            next.resume()
         }
     }
 }
