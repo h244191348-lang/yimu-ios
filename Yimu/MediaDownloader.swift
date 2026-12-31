@@ -289,7 +289,24 @@ enum MediaDownloader {
         }
         if reader.status == .failed { throw reader.error ?? MediaError.noAudioTrack }
         let peak = AudioExtractor.peak(pcm: pcm)
-        let segments = AudioExtractor.segment(pcm: pcm, start: cueBase ?? start)
+        // 2.22：整块 30 秒一次识别。
+        //
+        // 以前这里用 VAD 把窗口切成 <=8 秒的小块，一块一个识别请求：
+        //   · 句子被拦腰截断 —— whisper 只看得到半句话，识别质量掉一截
+        //     （「But every time.」+「time you checkin' out.」），时间戳也跟着偏；
+        //   · 整片 147 个请求，每个都要重新加载 148MB 模型，慢得要命。
+        // 现在：VAD 只当「有人声吗」的门卫（静音窗口直接跳过，不发请求），
+        // 有声音就把整段 30 秒原样送去 —— whisper 自己会跳过静音，
+        // 句子完整、逐句时间戳连续（实测 60 秒跨窗也连续）。
+        let base = cueBase ?? start
+        let vad = AudioExtractor.segment(pcm: pcm, start: base)
+        let span = Double(pcm.count / 2) / 16000.0
+        var segments: [AudioSegment]
+        if !vad.isEmpty && span <= 31.0 {
+            segments = [AudioSegment(start: base, end: base + span, pcm: pcm)]
+        } else {
+            segments = vad
+        }
         return DecodeReport(segments: segments, pcmBytes: pcm.count, peak: peak,
                              trackDuration: trackDuration, trackCount: tracks.count,
                              window: label ?? windowText(start, seconds))
