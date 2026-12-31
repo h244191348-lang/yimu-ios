@@ -827,6 +827,38 @@ final class BrowserViewController: UIViewController {
         var downloaded: Int64 = 0
         var total: Int64 = 0
 
+        // Cookie 拼一次就够，并发的时候每路都用同一份。
+        // 只带媒体域名自己的 cookie（跟 MediaDownloader.fetch 一个口径）。
+        let mediaHost = info.url.host ?? ""
+        let mediaCookies = cookies.filter {
+            $0.domain.contains(mediaHost)
+                || mediaHost.contains($0.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")))
+        }
+        let mediaCookieHeader: String? = mediaCookies.isEmpty
+            ? nil
+            : mediaCookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+
+        // 2.25：复用之前先验一下这个文件是不是完整的。
+        //
+        // 2.25 之前，下载被打断（比如又点了一次「预译」把预译停下）时，
+        // 半截文件照样被登记进片库；下一次就会「复用」它，
+        // 解音轨时除了第一段以外全是「无效的采样光标」，
+        // 表现就是「只有前面翻译了，后面全是空的」。
+        // 真机实测（2026-12-31 20:54）：61 MB 的片子只下了 4 MB
+        // 就被当成下完了，17 段里只有第 1 段解出了声音。
+        if let e = entry, !isHLS {
+            let expected = await MediaDownloader.contentLength(url: info.url,
+                                                                cookieHeader: mediaCookieHeader,
+                                                                referer: identity.referer,
+                                                                userAgent: identity.userAgent)
+            if let expected, expected > e.byteSize {
+                Diagnostics.send(["stage": "local-incomplete", "bytes": e.byteSize, "expected": expected])
+                VideoLibrary.shared.remove(e)
+                entry = nil
+                statusLabel.text = "本地这份是上次没下完的（\(Int(e.byteSize / 1024 / 1024))/\(Int(expected / 1024 / 1024)) MB），已删掉，这次重新下一遍"
+            }
+        }
+
         if var existing = entry {
             target = existing.videoURL
             downloaded = existing.byteSize
@@ -855,16 +887,6 @@ final class BrowserViewController: UIViewController {
         }
         let chunk: Int64 = 4 * 1024 * 1024
         let parallel = 6
-        // Cookie 拼一次就够，并发的时候每路都用同一份。
-        // 只带媒体域名自己的 cookie（跟 MediaDownloader.fetch 一个口径）。
-        let mediaHost = info.url.host ?? ""
-        let mediaCookies = cookies.filter {
-            $0.domain.contains(mediaHost)
-                || mediaHost.contains($0.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")))
-        }
-        let mediaCookieHeader: String? = mediaCookies.isEmpty
-            ? nil
-            : mediaCookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
         // 远端取音（HLS）要带的请求头：防盗链的站认 UA / Referer / Cookie
         var remoteHeaders: [String: String] = [:]
         if !identity.userAgent.isEmpty { remoteHeaders["User-Agent"] = identity.userAgent }
@@ -999,6 +1021,18 @@ final class BrowserViewController: UIViewController {
                     }
                 }
                 try handle.close()
+                // 2.25：没下完就不算数。
+                // 以前下载被打断时，半截文件照样被登记进片库，
+                // 下次「复用」它 → 除了第一段以外全都解不出声音
+                // （AVFoundationErrorDomain -11880 无效的采样光标），
+                // 表现就是「只有前面翻译了」。
+                // 现在：残缺文件删掉、不登记，下次从头下一遍。
+                if total > 0 && downloaded < total {
+                    Diagnostics.send(["stage": "download-incomplete", "bytes": downloaded, "total": total])
+                    try? FileManager.default.removeItem(at: target)
+                    statusLabel.text = "下载没下完（\(Int(downloaded / 1024 / 1024))/\(Int(total / 1024 / 1024)) MB），已作废；再点一次「预译」会从头下"
+                    return
+                }
                 Diagnostics.send(["stage": "download-done", "bytes": downloaded, "total": total])
 
                 // 下完了登记进片库

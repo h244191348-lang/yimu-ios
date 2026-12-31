@@ -96,6 +96,35 @@ enum MediaDownloader {
         return FetchResult(data: data, status: http.statusCode, headers: headers, totalLength: total)
     }
 
+    /// 2.25：只问文件到底多大（HEAD），不拉正文。
+    ///
+    /// 用来验「本地那份是不是完整的」—— 下载被打断时留下半截文件，
+    /// 复用它就只有前面几段解得出声音（真机实测：61 MB 的片子只下了 4 MB）。
+    /// 服务器不支持 HEAD 就返回 nil，调用方按「查不到」处理。
+    static func contentLength(url: URL,
+                              cookieHeader: String?,
+                              referer: String,
+                              userAgent: String) async -> Int64? {
+        var request = URLRequest(url: url)
+        request.httpMethod = "HEAD"
+        request.timeoutInterval = 15
+        if !userAgent.isEmpty { request.setValue(userAgent, forHTTPHeaderField: "User-Agent") }
+        if !referer.isEmpty { request.setValue(referer, forHTTPHeaderField: "Referer") }
+        if let cookieHeader {
+            request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 20
+        config.waitsForConnectivity = false
+        let session = URLSession(configuration: config)
+        guard let (_, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse,
+              http.statusCode < 400 else { return nil }
+        let len = http.expectedContentLength
+        return len > 0 ? len : nil
+    }
+
     /// 一批并发拉。返回按 offset 升序排好的 [(offset, data)]。
     /// 服务器不理 Range（回 200 而不是 206）就抛错，让调用方退回单流。
     static func fetchBatch(url: URL,

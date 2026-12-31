@@ -230,8 +230,16 @@ final class SegmentEngine {
                                                                 label: "\(Int(from))s+\(Int(window))s")
             }
         } catch {
+            let desc = yimuDescribe(error)
             Diagnostics.send(["stage": "decode-error", "segment": index,
-                              "window": "\(Int(from))s+\(Int(window))s", "error": yimuDescribe(error)])
+                              "window": "\(Int(from))s+\(Int(window))s", "error": desc])
+            // 2.25：-11880「无效的采样光标」不是「到片尾了」，是文件被截断了。
+            // （真机实测：下载只下了 4/61 MB，后面的段全是这个错，
+            //   结果就是「只有前面翻译了」。这种要单独报出来，别默默记成空段。）
+            if desc.contains("-11880") || desc.contains("无效的采样光标") {
+                Diagnostics.send(["stage": "decode-truncated", "segment": index,
+                                  "window": "\(Int(from))s+\(Int(window))s", "error": desc])
+            }
             // 解不出来（多半是到片尾了）也记成做过的，别一直重试
             cache[index] = []
             persist()
