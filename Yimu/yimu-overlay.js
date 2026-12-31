@@ -688,6 +688,13 @@
       overlayRect: rectOf(overlay),
       overlayParent: parent ? (parent.id || parent.className || parent.tagName) : null,
       overlayParentPosition: parent ? getComputedStyle(parent).position : null,
+      // 字幕轨：系统全屏靠它渲染，得能看出它到底被不被认下
+      trackExists: !!track,
+      trackMode: (track && track.track) ? track.track.mode : null,
+      trackCueCount: (track && track.track && track.track.cues) ? track.track.cues.length : null,
+      trackSrcHead: track ? String(track.src || '').slice(0, 28) : null,
+      wantShowing: wantShowing,
+      nativeFsNow: video ? !!video.webkitDisplayingFullscreen : false,
       mediaURL: video ? (video.currentSrc || video.src || '') : '',
       pageURL: location.href
     };
