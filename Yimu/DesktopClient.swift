@@ -36,13 +36,17 @@ enum DesktopError: LocalizedError {
 actor SpeechGate {
     static let shared = SpeechGate()
 
-    private var busy = false
+    /// 同时跑几路。台式机那边识别是并行进程（whisper-cli 各跑各的），
+    /// 翻译才是串行（llama-server 只有一个 slot）。
+    /// 一路太慢：174 块全排成一队，模型加载的固定开销把整片拖成好几分钟。
+    private let limit = 3
+    private var active = 0
     private var waiters: [CheckedContinuation<Void, Never>] = []
 
     /// 排队等一个位置
     func wait() async {
-        if !busy {
-            busy = true
+        if active < limit {
+            active += 1
             return
         }
         await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
@@ -57,10 +61,10 @@ actor SpeechGate {
     /// 第一个识别请求成功后整条段循环就卡死，字幕一直停在 0 句。
     func done() {
         if waiters.isEmpty {
-            busy = false
+            active = max(0, active - 1)
         } else {
-            let next = waiters.removeFirst()
-            next.resume()
+            // 位置直接交给下一个，active 不变（还是那么多路在跑）
+            waiters.removeFirst().resume()
         }
     }
 }
