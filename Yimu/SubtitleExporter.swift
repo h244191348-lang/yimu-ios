@@ -69,6 +69,8 @@ enum SubtitleExporter {
         }
         let duration = try await asset.load(.duration)
         let range = CMTimeRange(start: .zero, duration: duration)
+        // 字幕图层的显隐动画要铺满整条时间轴，所以这里把总时长留一份（秒）
+        let totalSeconds = duration.isNumeric ? max(0.1, duration.seconds) : 0.1
         try compVideo.insertTimeRange(range, of: srcVideo, at: .zero)
         try compAudio.insertTimeRange(range, of: srcAudio, at: .zero)
 
@@ -106,11 +108,21 @@ enum SubtitleExporter {
         let videoLayer = CALayer()
         videoLayer.frame = parent.bounds
         parent.addSublayer(videoLayer)
+        var made = 0
         for cue in cues {
-            if let layer = subtitleLayer(cue: cue, renderSize: renderSize) {
+            if let layer = subtitleLayer(cue: cue, renderSize: renderSize, total: totalSeconds) {
                 parent.addSublayer(layer)
+                made += 1
             }
         }
+        Diagnostics.send(["stage": "export-layers",
+                          "cues": cues.count,
+                          "layers": made,
+                          "width": Int(renderSize.width),
+                          "height": Int(renderSize.height),
+                          "total": totalSeconds,
+                          "firstStart": cues.map(\.start).min() ?? -1,
+                          "lastEnd": cues.map(\.end).max() ?? -1])
         videoComposition.animationTool = AVVideoCompositionCoreAnimationTool(
             postProcessingAsVideoLayer: videoLayer, in: parent)
 
@@ -160,11 +172,23 @@ enum SubtitleExporter {
             }
         }
         progress(1.0)
+        // 2.28：导出完自己抽两帧验一遍，结果回传诊断
+        let check = await verifyBurned(video: outVideo, cues: cues, total: totalSeconds)
+        Diagnostics.send(check)
         return Product(video: outVideo, srt: outSRT)
     }
 
-    /// 一条字幕画成一个图层：黑底白字，贴在画面底部
-    private static func subtitleLayer(cue: Caption, renderSize: CGSize) -> CALayer? {
+    /// 一条字幕画成一个图层：黑底白字，贴在画面底部。
+    ///
+    /// 2.28 修「烧完的成品里没有字幕」：
+    /// 以前给图层设了 beginTime/duration，又给它挂的透明度动画设了一遍 beginTime。
+    /// 图层的 beginTime 会把**挂在它上面的动画**整体往后推 —— 动画真正开始的时刻
+    /// 变成 2 × cue.start，而图层只在 [start, start+span] 这段里可见，
+    /// 于是除开头几条之外，全程 opacity 都停在模型值 0，一个字都画不出来。
+    ///
+    /// 现在图层不设 beginTime/duration，改用一条铺满整片时间轴的关键帧动画：
+    /// 窗口外 opacity 0，窗口内 1，进出各淡几十毫秒。
+    private static func subtitleLayer(cue: Caption, renderSize: CGSize, total: Double) -> CALayer? {
         let text = cue.zh.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
         let fontSize = max(16.0, renderSize.height * 0.06)
@@ -219,20 +243,142 @@ enum SubtitleExporter {
                              width: boxSize.width,
                              height: boxSize.height)
 
-        // 显隐窗口：图层的时间范围决定它什么时候出现，模型透明度 0 = 窗口外看不见
-        let begin = AVCoreAnimationBeginTimeAtZero + max(0, cue.start)
-        let span = max(0.05, cue.end - cue.start)
-        layer.beginTime = begin
-        layer.duration = span
+        // 显隐窗口：整条时间轴上的关键帧 —— 窗口外 0，窗口内 1
+        let start = max(0, cue.start)
+        let end = min(total, cue.end)
+        guard end - start >= 0.02 else { return nil }
+        let fade = min(0.08, (end - start) / 2)
+
+        var times: [Double] = []
+        var values: [Double] = []
+        if start > 0 {
+            times.append(0); values.append(0)
+            let rampIn = start - fade
+            if rampIn > 0 { times.append(rampIn); values.append(0) }
+            times.append(start); values.append(1)
+        } else {
+            times.append(0); values.append(1)
+        }
+        times.append(end); values.append(1)
+        if end < total {
+            let rampOut = end + fade
+            if rampOut < total { times.append(rampOut); values.append(0) }
+            times.append(total); values.append(0)
+        }
+
+        // 归一化成 keyTimes：必须严格递增，重复的点会让 CA 把整条动画丢掉
+        var keyTimes: [NSNumber] = []
+        var keyValues: [NSNumber] = []
+        var last = -1.0
+        for (t, v) in zip(times, values) {
+            let n = min(1, max(0, t / total))
+            if n <= last { continue }
+            last = n
+            keyTimes.append(NSNumber(value: n))
+            keyValues.append(NSNumber(value: v))
+        }
+        guard keyTimes.count >= 2, keyTimes.count == keyValues.count else { return nil }
+
+        let anim = CAKeyframeAnimation(keyPath: "opacity")
+        anim.values = keyValues
+        anim.keyTimes = keyTimes
+        anim.beginTime = AVCoreAnimationBeginTimeAtZero
+        anim.duration = total
+        anim.fillMode = .both
+        anim.isRemovedOnCompletion = false
         layer.opacity = 0
-        let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = 0.0
-        fade.toValue = 1.0
-        fade.beginTime = begin
-        fade.duration = min(0.2, span)
-        fade.fillMode = .forwards
-        fade.isRemovedOnCompletion = false
-        layer.add(fade, forKey: "yimu.subtitle")
+        layer.add(anim, forKey: "yimu.subtitle")
         return layer
+    }
+
+    /// 导出完自己验一遍：抽两帧 —— 一帧落在某条字幕的窗口里，一帧落在没字幕的空隙，
+    /// 量画面底部那条带子里的白字 / 黑底比例。
+    /// 字幕是白字压半透明黑底，两帧差得开才说明真的烧进去了。
+    /// 只回传诊断，不影响导出本身；动画要是没生效，这里会当场报 ok=false。
+    private static func verifyBurned(video: URL, cues: [Caption], total: Double) async -> [String: Any] {
+        var out: [String: Any] = ["stage": "export-verify"]
+        let usable = cues
+            .filter { $0.end - $0.start >= 0.4 && $0.start >= 0 && $0.end <= total }
+            .sorted { $0.start < $1.start }
+        guard let cue = usable.first else {
+            out["ok"] = false
+            out["why"] = "no-usable-cue"
+            return out
+        }
+        let onTime = cue.start + (cue.end - cue.start) / 2
+
+        // 找一段没字幕的空隙：第一句之前，或者两句之间
+        var offTime = -1.0
+        if let first = usable.first, first.start > 1.0 {
+            offTime = first.start / 2
+        } else if usable.count > 1 {
+            for i in 0..<(usable.count - 1) {
+                let gap = usable[i + 1].start - usable[i].end
+                if gap >= 0.8 { offTime = usable[i].end + gap / 2; break }
+            }
+        }
+        guard offTime >= 0 else {
+            out["ok"] = false
+            out["why"] = "no-gap"
+            return out
+        }
+
+        let asset = AVURLAsset(url: video)
+        let gen = AVAssetImageGenerator(asset: asset)
+        gen.requestedTimeToleranceBefore = .zero
+        gen.requestedTimeToleranceAfter = .zero
+        gen.appliesPreferredTrackTransform = true
+        gen.maximumSize = CGSize(width: 640, height: 640)
+
+        func bandStats(_ t: Double) async -> [String: Double]? {
+            let time = CMTime(seconds: t, preferredTimescale: 600)
+            guard let (cg, _) = try? await gen.image(at: time) else { return nil }
+            let bandH = max(2, Int(Double(cg.height) * 0.18))
+            guard let band = cg.cropping(to: CGRect(x: 0, y: cg.height - bandH,
+                                                    width: cg.width, height: bandH)) else { return nil }
+            let w = 160
+            let h = max(2, Int(Double(w) * Double(band.height) / Double(max(1, band.width))))
+            let bytes = w * h * 4
+            let buf = UnsafeMutableRawPointer.allocate(byteCount: bytes, alignment: 1)
+            defer { buf.deallocate() }
+            buf.initializeMemory(as: UInt8.self, repeating: 0, count: bytes)
+            guard let ctx = CGContext(data: buf, width: w, height: h, bitsPerComponent: 8,
+                                      bytesPerRow: w * 4,
+                                      space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+            ctx.draw(band, in: CGRect(x: 0, y: 0, width: w, height: h))
+            let px = buf.bindMemory(to: UInt8.self, capacity: bytes)
+            var white = 0
+            var dark = 0
+            var sum = 0
+            for i in stride(from: 0, to: bytes, by: 4) {
+                let r = Int(px[i]), g = Int(px[i + 1]), b = Int(px[i + 2])
+                if r > 215 && g > 215 && b > 215 { white += 1 }
+                if r < 70 && g < 70 && b < 70 { dark += 1 }
+                sum += (r + g + b) / 3
+            }
+            let n = Double(w * h)
+            return ["white": Double(white) / n, "dark": Double(dark) / n, "mean": Double(sum) / n]
+        }
+
+        guard let on = await bandStats(onTime), let off = await bandStats(offTime) else {
+            out["ok"] = false
+            out["why"] = "frame-failed"
+            return out
+        }
+        let whiteOn = on["white"] ?? 0
+        let whiteOff = off["white"] ?? 0
+        let darkOn = on["dark"] ?? 0
+        let darkOff = off["dark"] ?? 0
+        out["onTime"] = onTime
+        out["offTime"] = offTime
+        out["whiteOn"] = whiteOn
+        out["whiteOff"] = whiteOff
+        out["darkOn"] = darkOn
+        out["darkOff"] = darkOff
+        out["meanOn"] = on["mean"] ?? 0
+        out["meanOff"] = off["mean"] ?? 0
+        out["ok"] = (whiteOn - whiteOff > 0.005) || (whiteOn > 0.02) || (darkOn - darkOff > 0.03)
+        return out
     }
 }
