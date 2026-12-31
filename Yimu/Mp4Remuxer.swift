@@ -208,7 +208,7 @@ enum Mp4Remuxer {
     private static func sttsBody(deltas: [Int32]) -> Data {
         var runs: [(count: Int, delta: Int32)] = []
         for d in deltas {
-            if var last = runs.last, last.delta == d {
+            if let last = runs.last, last.delta == d {
                 runs[runs.count - 1].count = last.count + 1
             } else {
                 runs.append((1, d))

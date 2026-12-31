@@ -141,7 +141,7 @@ enum Mp4Parser {
             // hdlr 盒体：version/flags(4) + pre_defined(4) + handler_type(4)
             let kindStart = hdlr.bodyStart + 8
             guard kindStart + 4 <= b.count else { continue }
-            let kind = String(bytes: b[kindStart..<(kindStart + 4)], encoding: .latin1) ?? ""
+            let kind = String(bytes: b[kindStart..<(kindStart + 4)], encoding: .isoLatin1) ?? ""
             guard kind == "soun" else { continue }
 
             guard let mdhd = mk.first(where: { $0.type == "mdhd" }) else { continue }
@@ -244,7 +244,7 @@ enum Mp4Parser {
         var i = from
         while i + 8 <= to {
             let size = Int(readU32(b, i))
-            let type = String(bytes: b[(i + 4)..<(i + 8)], encoding: .latin1) ?? ""
+            let type = String(bytes: b[(i + 4)..<(i + 8)], encoding: .isoLatin1) ?? ""
             var header = 8
             var total = size
             if size == 1 {
