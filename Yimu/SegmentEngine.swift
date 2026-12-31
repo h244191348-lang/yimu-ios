@@ -266,9 +266,21 @@ final class SegmentEngine {
                                           "empty": translated.zh.isEmpty])
                     }
                     if !translated.zh.isEmpty {
-                        got.append(Caption(start: segment.start, end: segment.end,
-                                           zh: translated.zh, src: translated.source))
-                        cueCount += 1
+                        // 2.21：桌面端带回了逐句时间戳，就按句画字幕，
+                        // 时间轴才对得上画面（一整块话当一条字幕会提前一大截显示）
+                        if !translated.lines.isEmpty {
+                            for line in translated.lines {
+                                let a = segment.start + line.start
+                                let b = segment.start + line.end
+                                got.append(Caption(start: a, end: max(b, a + 0.05),
+                                                   zh: line.zh, src: line.src))
+                                cueCount += 1
+                            }
+                        } else {
+                            got.append(Caption(start: segment.start, end: segment.end,
+                                               zh: translated.zh, src: translated.source))
+                            cueCount += 1
+                        }
                     }
                 } else {
                     Diagnostics.send(["stage": "speech-error", "segment": index, "index": i,

@@ -86,6 +86,11 @@
 
   // 字幕盖贴着视频画面走：每帧按视频在视口里的位置更新
   function follow() {
+    // 安全网：系统播放器已经接管了，就把字幕轨切成 showing（迟一点也比不切强）
+    if (video && video.webkitDisplayingFullscreen && !wantShowing) {
+      wantShowing = true;
+      applyMode();
+    }
     if (video && video.isConnected) {
       const r = video.getBoundingClientRect();
       const vw = window.innerWidth || document.documentElement.clientWidth || 0;
@@ -164,20 +169,47 @@
     paint();
   }
 
-  // 全屏时不劫持系统的：让它自己跳系统全屏，字幕由系统播放器读 <track> 画出来。
-  // 只在 iPad 上有意义的 Fullscreen API 换成网页内全屏（iPhone 没有这个 API）。
+  // 2.21：不再劫持 requestFullscreen。
+  //
+  // 以前把 requestFullscreen 换成了自己做的 CSS 全屏（video 铺满整屏），
+  // 结果网页那层字幕盖在 CSS 全屏里是藏起来的，字幕只剩原生那一条撑着；
+  // 一旦预译结束、字幕刷新循环停掉，字幕就冻在最后一句不动了。
+  //
+  // 现在让系统播放器接管：译文挂成一条 <track>，进全屏前切成 showing，
+  // 系统播放器自己认这条轨、自己把字幕画出来 —— WatchTranslate 就是这么干的。
+  // 原来的函数留着不动，别的地方要用还能用。
   function watchFullscreen() {
     const proto = window.HTMLVideoElement && window.HTMLVideoElement.prototype;
     if (!proto) return;
-    if (!proto.__yimuFsHijack) {
-      proto.__yimuFsHijack = true;
-      if (proto.requestFullscreen) {
-        proto.requestFullscreen = function () { cssFullscreen(true); return Promise.resolve(); };
-      }
-      if (proto.exitFullscreen) {
-        proto.exitFullscreen = function () { cssFullscreen(false); return Promise.resolve(); };
-      }
+    if (!proto.__yimuFsNative) {
+      proto.__yimuFsNative = true;
+      proto.__yimuFsRequest = proto.requestFullscreen;
+      proto.__yimuFsExit = proto.exitFullscreen;
     }
+  }
+
+  // 顶栏「全屏」按钮走这条：优先系统播放器，其次整页全屏，最后才是自己拼的 CSS 全屏。
+  function nativeFullscreen() {
+    if (!video) return 'none';
+    try {
+      if (video.webkitEnterFullscreen) {
+        // 系统播放器接管前把字幕轨打开，它自己会把字幕画出来
+        wantShowing = true;
+        applyMode();
+        video.webkitEnterFullscreen();
+        return 'native';
+      }
+    } catch (e) {}
+    try {
+      if (video.requestFullscreen) {
+        // 整页全屏：网页那层字幕盖还在画面上，字幕轨不用开（免得两条叠在一起）
+        const p = video.requestFullscreen();
+        if (p && p.catch) p.catch(function () {});
+        return 'page';
+      }
+    } catch (e) {}
+    cssFullscreen(true);
+    return 'css';
   }
 
   // 进系统全屏前就把字幕轨打开，系统播放器一接管就能画。
@@ -261,7 +293,7 @@
       // 绝不能拿还没说到的那一条 —— 画面一暂停，字幕就还在往前跳，看着跟画面对不上。
       let best = null;
       for (const c of cues) {
-        if (c.s <= now && now - c.e <= 15) {
+        if (c.s <= now && now - c.e <= 5) {
           if (!best || c.s > best.s) best = c;
         }
       }
@@ -305,11 +337,13 @@
     video.addEventListener('webkitbeginfullscreen', () => {
       wantShowing = true;
       applyMode();
+      nativePost({ t: 'fullscreen', on: true });
       try { document.dispatchEvent(new Event('fullscreenchange')); } catch (e) {}
     });
     video.addEventListener('webkitendfullscreen', () => {
       wantShowing = false;
       applyMode();
+      nativePost({ t: 'fullscreen', on: false });
       paint();
     });
     // 用户点播放器的全屏按钮之前，先把轨打开 ——
@@ -716,6 +750,7 @@
   window[MARK] = {
     attach,
     cssFullscreen,
+    nativeFullscreen,
     // 原生那边按「退出全屏」时调用
     exitFullscreen() { cssFullscreen(false); },
     // 原生侧问：字幕盖此刻在不在画面上、视频在不在眼前

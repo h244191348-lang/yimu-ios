@@ -45,6 +45,13 @@ final class BrowserViewController: UIViewController {
     private var language = "en"
     private var translating = false
 
+    // 2.21：字幕刷新用的常驻定时器。
+    // 以前这个循环挂在 run() 里、还要求 translating 为真，
+    // 预译一结束它就退出 —— 全屏之后字幕冻在最后一句，
+    // 手机横过来字幕条还停在竖屏坐标，跑到屏幕外就看不见了。
+    private var captionTimer: Timer?
+    private var captionPlacing = false
+
     // 页面内收音的流水线
     private var tapMode = false
     private var tapQueue: [(pcm: Data, time: Double)] = []
@@ -176,6 +183,7 @@ final class BrowserViewController: UIViewController {
         addressField.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         setupCaptionBox()
+        startCaptionTicker()
 
         // 全屏时用的退出按钮（网页播放器自己的退出按钮在系统全屏里才有，
         // 我们不走系统全屏，所以自己给一个）
@@ -243,6 +251,43 @@ final class BrowserViewController: UIViewController {
         captionBox.frame = CGRect(x: 12, y: 0, width: 1, height: 58)
     }
 
+    /// 常驻的字幕刷新定时器。
+    ///
+    /// 2.21：以前这个循环是 run() 里的一段，条件是「正在翻译」。
+    /// 预译一结束条件就不成立了，循环退出 —— 全屏之后字幕就冻在最后一句不动；
+    /// 同一根因下字幕条的 frame 也停在竖屏的坐标上，横屏后直接跑到屏幕外。
+    /// 现在它跟翻译状态无关，一直跑。
+    private func startCaptionTicker() {
+        captionTimer?.invalidate()
+        let timer = Timer(timeInterval: 0.4, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            Task { @MainActor in
+                await self.tickCaption()
+            }
+        }
+        // .common：菜单栏转圈、滚动的时候也会继续走
+        RunLoop.main.add(timer, forMode: .common)
+        captionTimer = timer
+    }
+
+    private func tickCaption() async {
+        let now = await currentTime()
+        updateNativeCaption(now: now)
+    }
+
+    /// 转屏：字幕条是按 frame 摆的，Auto Layout 不会替它挪位置 ——
+    /// 不重新摆一次，横过来它就停在竖屏的坐标上，跑到屏幕外看不见了。
+    override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
+        super.viewWillTransition(to: size, with: coordinator)
+        coordinator.animate(alongsideTransition: { [weak self] _ in
+            guard let self else { return }
+            Task { @MainActor in
+                let now = await self.currentTime()
+                self.updateNativeCaption(now: now)
+            }
+        }, completion: nil)
+    }
+
     /// 按画面当前时间挑一条字幕，画到原生字幕条上
     private func updateNativeCaption(now: Double) {
         var hit: Caption? = nil
@@ -254,7 +299,7 @@ final class BrowserViewController: UIViewController {
             // 没有正好覆盖当前时间的那条，就显示「已经开口」的最新一条。
             // 绝不能拿还没说到的那条：画面一暂停，字幕就会一直往前跳，看着跟画面对不上。
             var best: Caption? = nil
-            for cue in cues where cue.start <= now && now - cue.end <= 15 {
+            for cue in cues where cue.start <= now && now - cue.end <= 5 {
                 if best == nil || cue.start > best!.start { best = cue }
             }
             hit = best
@@ -274,7 +319,10 @@ final class BrowserViewController: UIViewController {
             captionBox.isHidden = true
             return
         }
+        guard !captionPlacing else { return }
+        captionPlacing = true
         Task { @MainActor in
+            defer { self.captionPlacing = false }
             let state = await pageState()
             if let visible = state["overlayVisible"] as? Bool, visible {
                 captionBox.isHidden = true
@@ -361,13 +409,17 @@ final class BrowserViewController: UIViewController {
         setFullscreen(false)
     }
 
-    /// 顶栏那个「全屏」：网页内放大 + 把浏览器界面收起来，
-    /// 字幕由原生那条画在画面正下方。网页播放器自己的全屏按钮走的是系统全屏，
-    /// 那条路上字幕由系统播放器读 <track> 画（WatchTranslate 就是这么干的）。
+    /// 顶栏那个「全屏」：交给系统播放器接管（WatchTranslate 就是这么干的）。
+    ///
+    /// 2.21：以前是自己做的 CSS 全屏（把 video 铺满整屏），
+    /// 字幕只能靠原生那条字幕条撑着 —— 网页那层盖在 CSS 全屏里是藏起来的，
+    /// 预译一结束、字幕刷新循环一停，字幕就冻住不动了。
+    /// 现在优先让系统播放器接管：译文挂成一条 <track>，
+    /// 系统播放器自己画字幕，全屏里字幕全程跟着画面走。
+    /// 系统播放器用不了时，网页那边自己退回到 CSS 全屏。
     @objc private func enterWebFullscreen() {
-        let script = "window.__yimu && window.__yimu.cssFullscreen ? window.__yimu.cssFullscreen(true) : null"
+        let script = "window.__yimu && window.__yimu.nativeFullscreen ? window.__yimu.nativeFullscreen() : null"
         Task { _ = try? await self.webView.evaluateJavaScript(script) }
-        setFullscreen(true)
     }
 
     // MARK: - 译幕自己的播放器
@@ -519,16 +571,8 @@ final class BrowserViewController: UIViewController {
         downloadBytes = 0
         downloadDecodeUntil = -1
 
-        // 字幕条跟着画面时间走（页面里那层盖 + 原生这条，双保险）
-        let token = workerToken
-        Task { [weak self] in
-            while let self = self {
-                try? await Task.sleep(nanoseconds: 400_000_000)
-                guard self.translating, self.workerToken == token else { return }
-                let now = await self.currentTime()
-                self.updateNativeCaption(now: now)
-            }
-        }
+        // 2.21：字幕刷新搬到常驻定时器（startCaptionTicker），
+        // 不再跟着 translating 生死 —— 预译停了、翻译停了，字幕照样跟画面走。
 
         // 主路：页面内收音
         // 预译全片不走这条：预译要的是整片按段译，不是跟着播的音。
@@ -658,10 +702,12 @@ final class BrowserViewController: UIViewController {
         Task { [weak self] in
             guard let self = self else { return }
             var zh = "", src = ""
+            var lines: [SpeechLine] = []
             do {
                 let result = try await DesktopClient.shared.speech(pcm: job.pcm, lang: self.language)
                 zh = result.zh
                 src = result.source
+                lines = result.lines
             } catch {
                 if !self.isCancellation(error) {
                     NSLog("[Yimu] tap speech failed: %@", String(describing: error))
@@ -670,7 +716,17 @@ final class BrowserViewController: UIViewController {
             self.tapBusy = false
             if !zh.isEmpty {
                 let span = Double(job.pcm.count / 2) / 16000.0
-                self.tapCues.append(Caption(start: max(0, job.time - span), end: job.time, zh: zh, src: src))
+                let base = max(0, job.time - span)
+                // 2.21：有逐句时间戳就按句画，时间轴才准
+                if !lines.isEmpty {
+                    for line in lines {
+                        self.tapCues.append(Caption(start: base + line.start,
+                                                    end: base + line.end,
+                                                    zh: line.zh, src: line.src))
+                    }
+                } else {
+                    self.tapCues.append(Caption(start: base, end: job.time, zh: zh, src: src))
+                }
                 self.rebuildCues()
                 self.tapSent += 1
                 await self.pushCues()

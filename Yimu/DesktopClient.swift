@@ -3,10 +3,24 @@
 // 回应 {source, zh, review, asrMs, ms}。
 import Foundation
 
+/// 一句识别结果：whisper 给的「块内相对时间」（秒）+ 这一句的原文和译文。
+///
+/// 2.21 新增：桌面端以前把 whisper 的时间戳扔了（-nt），
+/// 一整块话并成一条字幕，于是「你准备好了吗？你等这一天很久了。非常久。」
+/// 整段在第一句的位置上一次性显示 —— 字幕跟声音对不上，根子在这儿。
+struct SpeechLine {
+    let start: Double
+    let end: Double
+    let src: String
+    let zh: String
+}
+
 struct DesktopResult {
     let zh: String
     let source: String
     let review: Bool
+    /// 逐句结果。老桌面端不返回这一项，就是空数组，走整块一条的老路。
+    let lines: [SpeechLine]
 }
 
 enum DesktopError: LocalizedError {
@@ -151,8 +165,24 @@ final class DesktopClient {
               let zh = object["zh"] as? String else {
             throw DesktopError.badReply
         }
+        // 2.21：逐句结果（块内相对时间）—— 有就用它按句画字幕
+        var lines: [SpeechLine] = []
+        if let arr = object["lines"] as? [Any] {
+            for item in arr {
+                guard let d = item as? [String: Any] else { continue }
+                let lineZh = d["zh"] as? String ?? ""
+                if lineZh.isEmpty { continue }
+                let s = (d["s"] as? NSNumber)?.doubleValue ?? 0
+                let e = (d["e"] as? NSNumber)?.doubleValue ?? 0
+                lines.append(SpeechLine(start: s,
+                                        end: max(e, s),
+                                        src: d["src"] as? String ?? "",
+                                        zh: lineZh))
+            }
+        }
         return DesktopResult(zh: zh,
                              source: object["source"] as? String ?? "",
-                             review: object["review"] as? Bool ?? false)
+                             review: object["review"] as? Bool ?? false,
+                             lines: lines)
     }
 }
