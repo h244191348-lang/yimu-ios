@@ -105,7 +105,11 @@ final class VideoLibrary {
             guard let data = try? Data(contentsOf: f),
                   let e = try? JSONDecoder().decode(LibraryEntry.self, from: data) else { continue }
             if FileManager.default.fileExists(atPath: e.videoURL.path) {
-                list.append(e)
+                // 2.27：老记录里存的是「一个时间段一条」（可能含好几句话），
+                // 读进来就按句切开 —— 导出成品 / SRT / 自带播放器都吃这份。
+                var fixed = e
+                fixed.cues = CaptionSplitter.split(e.cues)
+                list.append(fixed)
             } else {
                 try? FileManager.default.removeItem(at: f)   // 视频没了，记录也一并扔掉
             }

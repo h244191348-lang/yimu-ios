@@ -1364,7 +1364,12 @@ final class BrowserViewController: UIViewController {
         var all = tapCues
         all.append(contentsOf: engine.allCues)
         all.sort { $0.start < $1.start }
-        cues = all
+        // 2.27：一句一条字幕。
+        // whisper 的一个时间段里经常塞 2~4 句话（真机实测：
+        // 「只是为了确保你不是在装模作样。开始抚摸吧。不要试图控制自己的节奏。」）
+        // 整段一起冒出来就是「一下出现很多句子在一个画面里」。
+        // 这里按句末标点切开、时间按字数摊开，并顺手把重叠的时间段削平。
+        cues = CaptionSplitter.split(all)
     }
 
     /// 处理一段：解出这一段的音频 -> 切成小块送去识别 -> 结果按段缓存
