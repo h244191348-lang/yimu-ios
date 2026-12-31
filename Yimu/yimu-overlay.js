@@ -86,10 +86,12 @@
 
   // 字幕盖贴着视频画面走：每帧按视频在视口里的位置更新
   function follow() {
-    // 安全网：系统播放器已经接管了，就把字幕轨切成 showing（迟一点也比不切强）
-    if (video && video.webkitDisplayingFullscreen && !wantShowing) {
-      wantShowing = true;
-      applyMode();
+    // 字幕盖必须挂在 body 上：position:fixed 才是相对视口。
+    // 某些站会把 body 里的浮层挪进自己的容器（实测这条视频的播放器
+    // 就把字幕盖挪进了 page-video），一旦那边有 transform / overflow，
+    // 字幕就会被裁掉，全屏时更是直接跑到屏幕外 —— 一直盯住它，挪跑了就搬回来。
+    if (overlay && overlay.parentElement !== document.body) {
+      try { document.body.appendChild(overlay); } catch (e) {}
     }
     if (video && video.isConnected) {
       const r = video.getBoundingClientRect();
@@ -104,8 +106,9 @@
         el.style.left = left + 'px';
         el.style.width = width + 'px';
         el.style.top = Math.max(0, Math.min(r.bottom - h, Math.max(0, vh - h))) + 'px';
-        // 我们自己全屏时字幕由原生那条画（原生画的在画面正下方，永远跟得住）
-        el.style.visibility = (inView && !fsOn) ? 'visible' : 'hidden';
+        // 2.24：自己全屏时字幕盖照常显示（它就贴在视频画面底下，
+        // 位置比原生字幕条准）。原生那条留着当兜底。
+        el.style.visibility = inView ? 'visible' : 'hidden';
       }
       paint();
     }
@@ -146,6 +149,10 @@
         document.body.appendChild(mask);
       }
       document.documentElement.style.setProperty('overflow', 'hidden');
+      // 字幕盖也搬到 body：跟着 body 走才是相对视口
+      if (overlay && overlay.parentElement !== document.body) {
+        try { document.body.appendChild(overlay); } catch (e) {}
+      }
       try { const p = video.play(); if (p && p.catch) p.catch(function () {}); } catch (e) {}
       try { document.dispatchEvent(new Event('fullscreenchange')); } catch (e) {}
       // 网页内全屏（备用路线）：告诉原生把界面收起来，字幕交给原生那条画
@@ -169,45 +176,43 @@
     paint();
   }
 
-  // 2.21：不再劫持 requestFullscreen。
+  // 2.24：全屏不让系统播放器接管网页视频。
   //
-  // 以前把 requestFullscreen 换成了自己做的 CSS 全屏（video 铺满整屏），
-  // 结果网页那层字幕盖在 CSS 全屏里是藏起来的，字幕只剩原生那一条撑着；
-  // 一旦预译结束、字幕刷新循环停掉，字幕就冻在最后一句不动了。
+  // 2.21 试过「让系统播放器接管、字幕挂 <track>」这条路，2.23 真机实测不成立：
+  //   · 全屏事件起来了（webkitbeginfullscreen）
+  //   · 字幕轨 trackMode=showing、cue 也有（122 条）、src 是 data:text/vtt
+  //   · 结果系统全屏里一个字都没画
+  // 根因：WKWebView 根本不渲染 video 的字幕轨，
+  // 系统播放器接管网页视频时也就没字幕可画（Safari 才行，WKWebView 不行）。
   //
-  // 现在让系统播放器接管：译文挂成一条 <track>，进全屏前切成 showing，
-  // 系统播放器自己认这条轨、自己把字幕画出来 —— WatchTranslate 就是这么干的。
-  // 原来的函数留着不动，别的地方要用还能用。
+  // 所以全屏我们自己接管：video 铺满整屏，字幕盖挂在 body 上跟着画面走，
+  // 字幕保证看得见，也不用再赌系统播放器什么时候接管。
+  // 想要「系统播放器 + 字幕全程跟着」就用译幕自带播放器（右上角 ▶）：
+  // 它的字幕是画在播放器的 contentOverlayView 上，进系统全屏会一起带走。
   function watchFullscreen() {
     const proto = window.HTMLVideoElement && window.HTMLVideoElement.prototype;
     if (!proto) return;
-    if (!proto.__yimuFsNative) {
-      proto.__yimuFsNative = true;
-      proto.__yimuFsRequest = proto.requestFullscreen;
-      proto.__yimuFsExit = proto.exitFullscreen;
+    if (proto.__yimuFsHijack) return;
+    proto.__yimuFsHijack = true;
+    if (proto.requestFullscreen) {
+      proto.requestFullscreen = function () { cssFullscreen(true); return Promise.resolve(); };
+    }
+    if (proto.exitFullscreen) {
+      proto.exitFullscreen = function () { cssFullscreen(false); return Promise.resolve(); };
+    }
+    if (proto.webkitEnterFullscreen) {
+      proto.webkitEnterFullscreen = function () { cssFullscreen(true); };
+    }
+    if (proto.webkitExitFullscreen) {
+      proto.webkitExitFullscreen = function () { cssFullscreen(false); };
     }
   }
 
   // 顶栏「全屏」按钮走这条：优先系统播放器，其次整页全屏，最后才是自己拼的 CSS 全屏。
   function nativeFullscreen() {
     if (!video) return 'none';
-    try {
-      if (video.webkitEnterFullscreen) {
-        // 系统播放器接管前把字幕轨打开，它自己会把字幕画出来
-        wantShowing = true;
-        applyMode();
-        video.webkitEnterFullscreen();
-        return 'native';
-      }
-    } catch (e) {}
-    try {
-      if (video.requestFullscreen) {
-        // 整页全屏：网页那层字幕盖还在画面上，字幕轨不用开（免得两条叠在一起）
-        const p = video.requestFullscreen();
-        if (p && p.catch) p.catch(function () {});
-        return 'page';
-      }
-    } catch (e) {}
+    // 2.24：顶栏「全屏」也走译幕自己的全屏。
+    // 系统播放器那条路在 WKWebView 里没字幕（实测），不能拿它当默认。
     cssFullscreen(true);
     return 'css';
   }

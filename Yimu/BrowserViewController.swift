@@ -409,14 +409,13 @@ final class BrowserViewController: UIViewController {
         setFullscreen(false)
     }
 
-    /// 顶栏那个「全屏」：交给系统播放器接管（WatchTranslate 就是这么干的）。
+    /// 顶栏那个「全屏」：网页自己铺满整屏，字幕盖跟着画面走。
     ///
-    /// 2.21：以前是自己做的 CSS 全屏（把 video 铺满整屏），
-    /// 字幕只能靠原生那条字幕条撑着 —— 网页那层盖在 CSS 全屏里是藏起来的，
-    /// 预译一结束、字幕刷新循环一停，字幕就冻住不动了。
-    /// 现在优先让系统播放器接管：译文挂成一条 <track>，
-    /// 系统播放器自己画字幕，全屏里字幕全程跟着画面走。
-    /// 系统播放器用不了时，网页那边自己退回到 CSS 全屏。
+    /// 2.21/2.23 试过「交给系统播放器接管、字幕挂 <track>」，实测不成立：
+    /// WKWebView 不渲染 video 的字幕轨，系统全屏里一个字都没有。
+    /// 现在网页全屏由译幕自己接管，字幕保证看得见。
+    /// 想要「系统播放器 + 字幕全程跟着」就点右上角的 ▶（译幕自带播放器）：
+    /// 它的字幕画在播放器的 contentOverlayView 上，进系统全屏会一起带走。
     @objc private func enterWebFullscreen() {
         let script = "window.__yimu && window.__yimu.nativeFullscreen ? window.__yimu.nativeFullscreen() : null"
         Task { _ = try? await self.webView.evaluateJavaScript(script) }
