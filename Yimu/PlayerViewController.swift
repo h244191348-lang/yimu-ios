@@ -115,7 +115,12 @@ final class YimuPlayerViewController: AVPlayerViewController {
 
         // contentOverlayView 会被系统一起带进全屏；万一没有这个视图，
         // 就退回到加在播放器自己的视图上（全屏时可能看不到，至少不崩）。
-        let host = contentOverlayView ?? view
+        let host: UIView
+        if let overlay = contentOverlayView {
+            host = overlay
+        } else {
+            host = view!
+        }
         host.addSubview(captionBox)
         NSLayoutConstraint.activate([
             stack.topAnchor.constraint(equalTo: captionBox.topAnchor, constant: 8),
