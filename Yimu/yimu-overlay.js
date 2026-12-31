@@ -726,6 +726,9 @@
       try { return new URL(raw, document.baseURI || location.href).href; } catch (e) { return null; }
     },
     currentTime() { return video ? video.currentTime : 0; },
+    // 切到译幕自己的播放器时，网页这边要停下来（不然两个声音一起出）
+    pause() { try { if (video && !video.paused) video.pause(); } catch (e) {} },
+    play() { try { if (video) { const p = video.play(); if (p && p.catch) p.catch(function () {}); } } catch (e) {} },
     userAgent() { try { return navigator.userAgent || ''; } catch (e) { return ''; } },
     pageURL() { try { return location.href || ''; } catch (e) { return ''; } },
     playing() { return !!video && !video.paused && !video.ended; },

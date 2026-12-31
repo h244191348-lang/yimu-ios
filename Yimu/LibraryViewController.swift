@@ -1,6 +1,8 @@
 // 片库：手机本地下载过的视频 + 已译出来的字幕。
 // 保存、删除、导出带字幕的成品，都在这一页里做。
 import UIKit
+import AVFoundation
+import AVKit
 
 @MainActor
 final class LibraryViewController: UIViewController, UITableViewDataSource, UITableViewDelegate {
@@ -78,6 +80,9 @@ final class LibraryViewController: UIViewController, UITableViewDataSource, UITa
         tableView.deselectRow(at: indexPath, animated: true)
         let entry = entries[indexPath.row]
         let sheet = UIAlertController(title: entry.title, message: describe(entry), preferredStyle: .actionSheet)
+        sheet.addAction(UIAlertAction(title: "用译幕播放器播放", style: .default) { [weak self] _ in
+            self?.play(entry)
+        })
         sheet.addAction(UIAlertAction(title: "导出带字幕成品", style: .default) { [weak self] _ in
             self?.export(entry)
         })
@@ -114,6 +119,21 @@ final class LibraryViewController: UIViewController, UITableViewDataSource, UITa
     }
 
     // MARK: - 动作
+
+    /// 用译幕播放器放这个视频：字幕画在播放器里（不是网页浮层），
+    /// 所以点全屏跳系统播放器时字幕跟着走。
+    private func play(_ entry: LibraryEntry) {
+        guard FileManager.default.fileExists(atPath: entry.videoURL.path) else {
+            alert("原片文件已经不在了，删掉这条记录吧。")
+            return
+        }
+        let vc = YimuPlayerViewController()
+        vc.modalPresentationStyle = .fullScreen
+        vc.player = AVPlayer(playerItem: AVPlayerItem(url: entry.videoURL))
+        vc.player?.play()
+        vc.update(cues: entry.cues)
+        present(vc, animated: true)
+    }
 
     /// 导出带字幕的成品：烧录进画面，再丢给系统分享面板
     private func export(_ entry: LibraryEntry) {

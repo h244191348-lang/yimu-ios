@@ -7,6 +7,8 @@
 //   B 原生下载（兜底）：用 URLSession 把视频文件拉下来自己解码音轨。
 //     防盗链的站只能这样，而且能拿到确切的 HTTP 状态码，好排查。
 import UIKit
+import AVFoundation
+import AVKit
 import WebKit
 
 @MainActor
@@ -29,6 +31,12 @@ final class BrowserViewController: UIViewController {
     private weak var topStack: UIStackView?
     private var isFullscreen = false
     private let fsExitButton = UIButton(type: .system)
+
+    // 译幕自己的播放器（照 WatchTranslate 的路子：字幕是播放器的一部分）
+    private var playerVC: YimuPlayerViewController?
+    private var currentEntry: LibraryEntry?
+    private var playerTime: Double?
+    private let playerButton = UIButton(type: .system)
 
     private var worker: Task<Void, Never>?
     private var workerToken = 0
@@ -112,7 +120,14 @@ final class BrowserViewController: UIViewController {
         fsWeb.titleLabel?.font = UIFont.systemFont(ofSize: 15, weight: .semibold)
         fsWeb.addTarget(self, action: #selector(enterWebFullscreen), for: .touchUpInside)
 
-        let stack = UIStackView(arrangedSubviews: [addressField, go, fsWeb])
+        // 译幕自己的播放器：字幕是播放器的一部分，点全屏字幕跟着走
+        playerButton.setTitle("▶", for: .normal)
+        playerButton.setTitleColor(UIColor(red: 0.35, green: 0.89, blue: 0.76, alpha: 1), for: .normal)
+        playerButton.titleLabel?.font = UIFont.systemFont(ofSize: 17, weight: .semibold)
+        playerButton.addTarget(self, action: #selector(openPlayer), for: .touchUpInside)
+        playerButton.isEnabled = false
+
+        let stack = UIStackView(arrangedSubviews: [addressField, go, fsWeb, playerButton])
         stack.axis = .horizontal
         stack.spacing = 8
         stack.alignment = .center
@@ -327,6 +342,40 @@ final class BrowserViewController: UIViewController {
         let script = "window.__yimu && window.__yimu.cssFullscreen ? window.__yimu.cssFullscreen(true) : null"
         Task { _ = try? await self.webView.evaluateJavaScript(script) }
         setFullscreen(true)
+    }
+
+    // MARK: - 译幕自己的播放器
+
+    /// 打开译幕播放器：播本地文件，字幕画在播放器里（不是网页浮层），
+    /// 所以点全屏跳系统播放器时字幕跟着走 —— 这正是 WatchTranslate 的路子。
+    @objc private func openPlayer() {
+        guard let entry = currentEntry else {
+            statusLabel.text = "这个视频还没下下来，等下载完再进播放器"
+            return
+        }
+        let vc = YimuPlayerViewController()
+        vc.modalPresentationStyle = .fullScreen
+        vc.player = AVPlayer(playerItem: AVPlayerItem(url: entry.videoURL))
+        vc.player?.play()
+        vc.update(cues: cues)
+        vc.onTime = { [weak self] t in
+            guard let self else { return }
+            // 播放器在放，就以播放器的位置为准：解码进度、字幕时间都跟着它走
+            self.playerTime = t
+        }
+        vc.onClose = { [weak self] in
+            guard let self else { return }
+            self.playerVC = nil
+            self.playerTime = nil
+            let script = "window.__yimu && window.__yimu.play ? window.__yimu.play() : null"
+            Task { _ = try? await self.webView.evaluateJavaScript(script) }
+        }
+        playerVC = vc
+        // 网页先暂停，不然两个声音一起出
+        let script = "window.__yimu && window.__yimu.pause ? window.__yimu.pause() : null"
+        Task { _ = try? await self.webView.evaluateJavaScript(script) }
+        present(vc, animated: true)
+        Diagnostics.send(["stage": "player-open", "id": entry.id])
     }
 
     override var prefersStatusBarHidden: Bool { isFullscreen }
@@ -613,6 +662,8 @@ final class BrowserViewController: UIViewController {
             existing.subtitleEnd = 0
             VideoLibrary.shared.update(existing)
             entry = existing
+            currentEntry = existing
+            playerButton.isEnabled = true
             statusLabel.text = "本地已有这个视频，直接开始翻译…"
             Diagnostics.send(["stage": "reuse-local", "id": existing.id, "bytes": downloaded])
         } else {
@@ -751,6 +802,8 @@ final class BrowserViewController: UIViewController {
                                                      fileName: target.lastPathComponent,
                                                      byteSize: size,
                                                      duration: info.duration)
+                currentEntry = entry
+                playerButton.isEnabled = true
                 statusLabel.text = "已下载 \(Int(size / 1024 / 1024)) MB · 点右上角文件夹可导出带字幕的成品"
             }
 
@@ -979,6 +1032,8 @@ final class BrowserViewController: UIViewController {
     }
 
     private func currentTime() async -> Double {
+        // 译幕播放器在放的时候，以播放器的位置为准
+        if let t = playerTime { return t }
         let script = "window.__yimu ? window.__yimu.currentTime() : 0"
         guard let value = try? await webView.evaluateJavaScript(script),
               let number = value as? NSNumber else { return 0 }
@@ -990,6 +1045,8 @@ final class BrowserViewController: UIViewController {
         guard let data = try? JSONSerialization.data(withJSONObject: list),
               let json = String(data: data, encoding: .utf8) else { return }
         _ = try? await webView.evaluateJavaScript("window.__yimu && window.__yimu.cues(\(json));")
+        // 播放器里的字幕也跟着更新（翻译是边跑边出的）
+        playerVC?.update(cues: cues)
     }
 
     // MARK: - 设置

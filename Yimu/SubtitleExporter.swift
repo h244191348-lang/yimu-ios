@@ -91,12 +91,14 @@ enum SubtitleExporter {
         instruction.timeRange = range
         let layerInstruction = AVMutableVideoCompositionLayerInstruction(assetTrack: compVideo)
         layerInstruction.setTransform(transform, at: .zero)
-        instruction.layerInstruction = layerInstruction
+        // 新版 SDK 上是 layerInstructions（数组），没有单个 layerInstruction 这个成员
+        instruction.layerInstructions = [layerInstruction]
 
         let videoComposition = AVMutableVideoComposition()
         videoComposition.renderSize = renderSize
         videoComposition.frameDuration = CMTime(value: 1, timescale: 30)
-        videoComposition.instructions = [instruction]
+        // instructions 的元素类型是协议，显式转一下，省得编译器在数组字面量上卡住
+        videoComposition.instructions = [instruction as AVVideoCompositionInstructionProtocol]
 
         // 字幕层：每条字幕一张图，贴在画面底部
         let parent = CALayer()
