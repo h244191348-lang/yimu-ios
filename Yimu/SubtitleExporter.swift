@@ -80,16 +80,23 @@ enum SubtitleExporter {
         if renderSize.width < 1 || renderSize.height < 1 {
             renderSize = CGSize(width: 640, height: 360)
         }
-        // 合成轨要带上原始尺寸和朝向，否则导出来是躺着的（或者尺寸为 0）
-        compVideo.naturalSize = naturalSize
-        compVideo.preferredTransform = transform
+        // 朝向只在这里设一次：图层指令的 setTransform 把画面摆正，
+        // 合成轨自己的 preferredTransform 保持默认的 identity，
+        // 两个都设的话播放器会再转一次，导出来是躺的。
+        //
+        // instructions 数组要的是 AVVideoCompositionInstructionProtocol，
+        // 满足它的只有 AVMutableVideoCompositionInstruction（Apple 官方示例那一套）。
+        // 图层指令（LayerInstruction）不是协议的宿主，直接塞进数组编译不过。
+        let instruction = AVMutableVideoCompositionInstruction()
+        instruction.timeRange = range
+        let layerInstruction = AVMutableVideoCompositionLayerInstruction(assetTrack: compVideo)
+        layerInstruction.setTransform(transform, at: .zero)
+        instruction.layerInstruction = layerInstruction
 
-        // Xcode 26 的 SDK 里 AVMutableVideoCompositionLayerInstruction 不满足
-        // AVVideoCompositionInstructionProtocol，手写 instructions 数组过不了编译。
-        // 让系统自己按素材属性生成这一套，最省事也最稳。
-        let videoComposition = AVMutableVideoComposition(propertiesOf: composition)
+        let videoComposition = AVMutableVideoComposition()
         videoComposition.renderSize = renderSize
         videoComposition.frameDuration = CMTime(value: 1, timescale: 30)
+        videoComposition.instructions = [instruction]
 
         // 字幕层：每条字幕一张图，贴在画面底部
         let parent = CALayer()

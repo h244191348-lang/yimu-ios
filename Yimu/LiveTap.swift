@@ -49,6 +49,14 @@ final class TapBridge: NSObject, WKScriptMessageHandler {
             DispatchQueue.main.async { [weak self] in
                 self?.owner?.receiveReset()
             }
+        case "fullscreen":
+            // 网页那边把「全屏」交给我们自己做：
+            // 原生把地址栏、导航栏收起来，字幕条挪到画面底下，
+            // 这样点完全屏字幕还在（系统播放器那种全屏会把整个 App 盖住）。
+            let on = (body["on"] as? NSNumber)?.boolValue ?? false
+            DispatchQueue.main.async { [weak self] in
+                self?.owner?.receiveFullscreen(on)
+            }
         default:
             break
         }

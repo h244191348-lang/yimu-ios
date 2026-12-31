@@ -11,12 +11,14 @@ enum MediaError: LocalizedError {
     case http(Int, String)
     case noAudioTrack
     case empty
+    case rangeIgnored(Int)
 
     var errorDescription: String? {
         switch self {
         case .http(let code, let text): return "媒体服务器回了 \(code)：\(text)"
         case .noAudioTrack: return "下下来的文件里没有音轨（可能 moov 在文件末尾）"
         case .empty: return "媒体服务器没给内容"
+        case .rangeIgnored(let code): return "服务器不理分段请求（回了 \(code)）"
         }
     }
 }
@@ -36,6 +38,20 @@ enum MediaDownloader {
                       referer: String,
                       userAgent: String,
                       range: ClosedRange<Int64>? = nil) async throws -> FetchResult {
+        // Cookie 只带媒体域名自己的
+        let host = url.host ?? ""
+        let mine = cookies.filter { $0.domain.contains(host) || host.contains($0.domain.trimmingCharacters(in: CharacterSet(charactersIn: "."))) }
+        let cookieHeader = mine.isEmpty ? nil : mine.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+        return try await fetchRaw(url: url, cookieHeader: cookieHeader,
+                                 referer: referer, userAgent: userAgent, range: range)
+    }
+
+    /// 并发拉用的底层版本：Cookie 已经拼成字符串，方便塞进并发任务里传。
+    static func fetchRaw(url: URL,
+                         cookieHeader: String?,
+                         referer: String,
+                         userAgent: String,
+                         range: ClosedRange<Int64>? = nil) async throws -> FetchResult {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.timeoutInterval = 30
@@ -46,11 +62,8 @@ enum MediaDownloader {
         if let range {
             request.setValue("bytes=\(range.lowerBound)-\(range.upperBound)", forHTTPHeaderField: "Range")
         }
-        // Cookie 只带媒体域名自己的
-        let host = url.host ?? ""
-        let mine = cookies.filter { $0.domain.contains(host) || host.contains($0.domain.trimmingCharacters(in: CharacterSet(charactersIn: "."))) }
-        if !mine.isEmpty {
-            request.setValue(mine.map { "\($0.name)=\($0.value)" }.joined(separator: "; "), forHTTPHeaderField: "Cookie")
+        if let cookieHeader {
+            request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
         }
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 30
@@ -75,6 +88,29 @@ enum MediaDownloader {
             throw MediaError.http(http.statusCode, snippet.replacingOccurrences(of: "\n", with: " "))
         }
         return FetchResult(data: data, status: http.statusCode, headers: headers, totalLength: total)
+    }
+
+    /// 一批并发拉。返回按 offset 升序排好的 [(offset, data)]。
+    /// 服务器不理 Range（回 200 而不是 206）就抛错，让调用方退回单流。
+    static func fetchBatch(url: URL,
+                           cookieHeader: String?,
+                           referer: String,
+                           userAgent: String,
+                           ranges: [ClosedRange<Int64>]) async throws -> [(Int64, Data)] {
+        let parts = try await withThrowingTaskGroup(of: (Int64, Data).self) { group -> [(Int64, Data)] in
+            for r in ranges {
+                group.addTask {
+                    let res = try await fetchRaw(url: url, cookieHeader: cookieHeader,
+                                                referer: referer, userAgent: userAgent, range: r)
+                    guard res.status == 206 else { throw MediaError.rangeIgnored(res.status) }
+                    return (r.lowerBound, res.data)
+                }
+            }
+            var out: [(Int64, Data)] = []
+            for try await item in group { out.append(item) }
+            return out
+        }
+        return parts.sorted { $0.0 < $1.0 }
     }
 
     /// 把下到的字节写成一个临时文件

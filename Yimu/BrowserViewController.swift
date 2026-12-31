@@ -24,6 +24,12 @@ final class BrowserViewController: UIViewController {
     private let captionSrc = UILabel()
     private var captionStack: UIStackView?
 
+    // 全屏：自己拼，不交给系统播放器。
+    // 系统播放器一接管，整个 App 都被盖住，原生字幕条也就跟着没了。
+    private weak var topStack: UIStackView?
+    private var isFullscreen = false
+    private let fsExitButton = UIButton(type: .system)
+
     private var worker: Task<Void, Never>?
     private var workerToken = 0
     private var cues: [Caption] = []
@@ -100,7 +106,13 @@ final class BrowserViewController: UIViewController {
         statusLabel.text = "打开视频页，点右上角「译幕」开始"
         statusLabel.numberOfLines = 3
 
-        let stack = UIStackView(arrangedSubviews: [addressField, go])
+        let fsWeb = UIButton(type: .system)
+        fsWeb.setTitle("全屏", for: .normal)
+        fsWeb.setTitleColor(UIColor(red: 0.35, green: 0.89, blue: 0.76, alpha: 1), for: .normal)
+        fsWeb.titleLabel?.font = UIFont.systemFont(ofSize: 15, weight: .semibold)
+        fsWeb.addTarget(self, action: #selector(enterWebFullscreen), for: .touchUpInside)
+
+        let stack = UIStackView(arrangedSubviews: [addressField, go, fsWeb])
         stack.axis = .horizontal
         stack.spacing = 8
         stack.alignment = .center
@@ -109,6 +121,7 @@ final class BrowserViewController: UIViewController {
         top.spacing = 4
         top.isLayoutMarginsRelativeArrangement = true
         top.layoutMargins = UIEdgeInsets(top: 8, left: 12, bottom: 8, right: 12)
+        topStack = top
 
         let root = UIStackView(arrangedSubviews: [top, webView])
         root.axis = .vertical
@@ -125,6 +138,23 @@ final class BrowserViewController: UIViewController {
         addressField.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         setupCaptionBox()
+
+        // 全屏时用的退出按钮（网页播放器自己的退出按钮在系统全屏里才有，
+        // 我们不走系统全屏，所以自己给一个）
+        fsExitButton.setTitle("退出全屏", for: .normal)
+        fsExitButton.setTitleColor(.white, for: .normal)
+        fsExitButton.backgroundColor = UIColor(white: 0, alpha: 0.55)
+        fsExitButton.layer.cornerRadius = 14
+        fsExitButton.titleLabel?.font = UIFont.systemFont(ofSize: 13, weight: .semibold)
+        fsExitButton.addTarget(self, action: #selector(exitFullscreenTapped), for: .touchUpInside)
+        fsExitButton.isHidden = true
+        fsExitButton.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(fsExitButton)
+        NSLayoutConstraint.activate([
+            fsExitButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 6),
+            fsExitButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            fsExitButton.heightAnchor.constraint(equalToConstant: 28)
+        ])
 
         navigationItem.rightBarButtonItems = [
             UIBarButtonItem(image: UIImage(systemName: "folder"), style: .plain, target: self, action: #selector(openLibrary)),
@@ -213,6 +243,17 @@ final class BrowserViewController: UIViewController {
                 return
             }
             captionBox.isHidden = false
+            let boxH: CGFloat = 58
+            if isFullscreen {
+                // 全屏：视频铺满整块屏幕，字幕就贴在画面底部（安全区上方）。
+                // 这时候网页里那层盖是藏着的，字幕只有原生这一条。
+                let bottom = view.safeAreaLayoutGuide.layoutFrame.maxY
+                captionBox.frame = CGRect(x: 12,
+                                          y: max(0, bottom - boxH - 12),
+                                          width: max(120, view.bounds.width - 24),
+                                          height: boxH)
+                return
+            }
             let webOrigin = webView.convert(webView.bounds, to: view)
             let scale = webView.page.scaleFactor
             var rect = CGRect.zero
@@ -226,7 +267,6 @@ final class BrowserViewController: UIViewController {
                               width: CGFloat(w) * scale,
                               height: CGFloat(h) * scale)
             }
-            let boxH: CGFloat = 58
             if rect.width < 60 || rect.height < 20 {
                 // 拿不到视频位置就退回屏幕底部
                 captionBox.frame = CGRect(x: 12,
@@ -249,6 +289,49 @@ final class BrowserViewController: UIViewController {
               let object = value as? [String: Any] else { return [:] }
         return object
     }
+
+    // MARK: - 全屏：自己拼，字幕全程都在
+
+    /// 网页那边点全屏时通知过来：把浏览器界面收起来，字幕条交给原生画。
+    func receiveFullscreen(_ on: Bool) {
+        setFullscreen(on)
+        Diagnostics.send(["stage": "fullscreen", "on": on])
+    }
+
+    private func setFullscreen(_ on: Bool) {
+        guard on != isFullscreen else { return }
+        isFullscreen = on
+        // 顶栏（地址栏 + 状态）收起来，网页就铺满整块屏幕
+        topStack?.isHidden = on
+        navigationController?.setNavigationBarHidden(on, animated: true)
+        UIApplication.shared.isIdleTimerDisabled = on
+        fsExitButton.isHidden = !on
+        setNeedsStatusBarAppearanceUpdate()
+        // 视频位置变了，字幕条要重新摆一次
+        Task { @MainActor in
+            let now = await self.currentTime()
+            self.updateNativeCaption(now: now)
+        }
+    }
+
+    @objc private func exitFullscreenTapped() {
+        let script = "window.__yimu && window.__yimu.exitFullscreen ? window.__yimu.exitFullscreen() : null"
+        Task { _ = try? await self.webView.evaluateJavaScript(script) }
+        setFullscreen(false)
+    }
+
+    /// 顶栏那个「全屏」：网页内放大 + 把浏览器界面收起来，
+    /// 字幕由原生那条画在画面正下方。网页播放器自己的全屏按钮走的是系统全屏，
+    /// 那条路上字幕由系统播放器读 <track> 画（WatchTranslate 就是这么干的）。
+    @objc private func enterWebFullscreen() {
+        let script = "window.__yimu && window.__yimu.cssFullscreen ? window.__yimu.cssFullscreen(true) : null"
+        Task { _ = try? await self.webView.evaluateJavaScript(script) }
+        setFullscreen(true)
+    }
+
+    override var prefersStatusBarHidden: Bool { isFullscreen }
+
+    override var prefersHomeIndicatorAutoHidden: Bool { isFullscreen }
 
     // MARK: - 页面
 
@@ -318,7 +401,9 @@ final class BrowserViewController: UIViewController {
         if mode == "running" {
             tapMode = true
             statusLabel.text = "页面内收音已开，等第一段声音…"
-            let ok = await waitForFirstSound(seconds: 12)
+            // 2.13：只等 5 秒。跨域的站页面内收音基本取不到声音，
+            // 干等 12 秒再回落，用户白等（诊断里两次都是 tap-timeout）。
+            let ok = await waitForFirstSound(seconds: 5)
             if ok {
                 await tapWatch()
                 return
@@ -343,12 +428,12 @@ final class BrowserViewController: UIViewController {
         if now == "running" { return "running" }
         if now == "no-video" { return "no-video" }
         if now == "not-supported" { return "not-supported" }
-        var state = await awaitTapState(seconds: 8)
+        var state = await awaitTapState(seconds: 6)
         if state == "running" { return "running" }
         if state == "failed" {
             // 多半是浏览器要一个用户手势才让收音启动：让用户在页面上碰一下
             statusLabel.text = "浏览器还没放行收音：在页面上点一下视频让它播起来，我接着收"
-            state = await awaitTapState(seconds: 25)
+            state = await awaitTapState(seconds: 10)
             if state == "running" { return "running" }
         }
         return "failed"
@@ -503,7 +588,7 @@ final class BrowserViewController: UIViewController {
         let cookies = await pageCookies()
         let identity = await pageIdentity()
         let cookieHeader = cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
-        statusLabel.text = "正在下载视频文件…（防盗链的站只能这样）"
+        statusLabel.text = "正在下载视频文件…（关掉声音照样能译：我们读的是文件，不靠喇叭）"
         Diagnostics.send(["stage": "download-start",
                           "mediaURL": info.url.absoluteString,
                           "pageURL": identity.referer,
@@ -539,30 +624,120 @@ final class BrowserViewController: UIViewController {
             target = file
         }
         let chunk: Int64 = 4 * 1024 * 1024
+        let parallel = 6
+        // Cookie 拼一次就够，并发的时候每路都用同一份。
+        // 只带媒体域名自己的 cookie（跟 MediaDownloader.fetch 一个口径）。
+        let mediaHost = info.url.host ?? ""
+        let mediaCookies = cookies.filter {
+            $0.domain.contains(mediaHost)
+                || mediaHost.contains($0.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")))
+        }
+        let mediaCookieHeader: String? = mediaCookies.isEmpty
+            ? nil
+            : mediaCookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
 
         do {
             if entry == nil {
                 // 整份只下一次。2.9 在这里出过一个 bug：下完又接着下，
                 // 文件被追加成两倍还停不下来。
                 let handle = try FileHandle(forWritingTo: target)
-                while !Task.isCancelled {
-                    let result = try await MediaDownloader.fetch(url: info.url, cookies: cookies,
+                // 2.13：并发拉。单条流只有 1 MB/s，47 MB 要 45 秒 —— 用户干等着，
+                // 字幕根本追不上画面。6 路一起拉，8 秒就下完。
+                var mode = "parallel"
+                do {
+                    let head = try await MediaDownloader.fetchRaw(url: info.url, cookieHeader: mediaCookieHeader,
                                                                 referer: identity.referer,
                                                                 userAgent: identity.userAgent,
-                                                                range: downloaded...(downloaded + chunk - 1))
-                    if result.data.isEmpty { break }
-                    try handle.write(contentsOf: result.data)
-                    downloaded += Int64(result.data.count)
-                    downloadBytes = downloaded
-                    if let t = result.totalLength, t > 0 { total = t }
-                    statusLabel.text = "正在下载 \(Int(downloaded / 1024 / 1024)) MB / \(Int(total / 1024 / 1024)) MB"
-                    Diagnostics.send(["stage": "download-chunk",
-                                      "status": result.status,
-                                      "bytes": result.data.count,
-                                      "total": total,
-                                      "downloaded": downloaded])
-                    if total > 0 && downloaded >= total { break }
-                    if result.data.count < Int(chunk) { break }
+                                                                range: 0...(chunk - 1))
+                    if head.status == 206 {
+                        total = head.totalLength ?? 0
+                        try handle.write(contentsOf: head.data)
+                        downloaded = Int64(head.data.count)
+                        downloadBytes = downloaded
+                        if total > downloaded { mode = "parallel" }
+                        else if total == downloaded { mode = "whole" }
+                        else { mode = "sequential" }
+                    } else if head.status == 200 {
+                        // 服务器不理 Range，整份一次就下来了
+                        try handle.write(contentsOf: head.data)
+                        downloaded = Int64(head.data.count)
+                        downloadBytes = downloaded
+                        total = downloaded
+                        mode = "whole"
+                    } else {
+                        mode = "sequential"
+                    }
+                    Diagnostics.send(["stage": "download-chunk", "status": head.status,
+                                      "bytes": head.data.count, "total": total,
+                                      "downloaded": downloaded, "mode": mode])
+                } catch {
+                    mode = "sequential"
+                    Diagnostics.send(["stage": "download-probe-error", "error": describe(error)])
+                }
+
+                if mode == "parallel" {
+                    var ranges: [ClosedRange<Int64>] = []
+                    var off = downloaded
+                    while off < total {
+                        let end = min(off + chunk - 1, total - 1)
+                        ranges.append(off...end)
+                        off += chunk
+                    }
+                    var i = 0
+                    while i < ranges.count {
+                        if Task.isCancelled { break }
+                        let upper = min(i + parallel, ranges.count)
+                        let batch = Array(ranges[i..<upper])
+                        var got = 0
+                        do {
+                            let parts = try await MediaDownloader.fetchBatch(url: info.url, cookieHeader: mediaCookieHeader,
+                                                                              referer: identity.referer,
+                                                                              userAgent: identity.userAgent,
+                                                                              ranges: batch)
+                            for (_, data) in parts {
+                                try handle.write(contentsOf: data)
+                                downloaded += Int64(data.count)
+                                got += data.count
+                            }
+                        } catch {
+                            // 这一批不行就退回单流慢慢拉
+                            Diagnostics.send(["stage": "download-batch-error", "error": describe(error)])
+                            for r in batch {
+                                if Task.isCancelled { break }
+                                let res = try await MediaDownloader.fetchRaw(url: info.url, cookieHeader: mediaCookieHeader,
+                                                                            referer: identity.referer,
+                                                                            userAgent: identity.userAgent,
+                                                                            range: r)
+                                try handle.write(contentsOf: res.data)
+                                downloaded += Int64(res.data.count)
+                                got += res.data.count
+                            }
+                        }
+                        downloadBytes = downloaded
+                        statusLabel.text = "正在下载 \(Int(downloaded / 1024 / 1024)) MB / \(Int(total / 1024 / 1024)) MB（\(parallel) 路并发）"
+                        Diagnostics.send(["stage": "download-chunk", "status": 206,
+                                          "bytes": got, "total": total, "downloaded": downloaded])
+                        i = upper
+                    }
+                } else if mode == "sequential" {
+                    statusLabel.text = "这个服务器不支持分段下载，改成一段段下…"
+                    while !Task.isCancelled {
+                        let result = try await MediaDownloader.fetchRaw(url: info.url, cookieHeader: mediaCookieHeader,
+                                                                      referer: identity.referer,
+                                                                      userAgent: identity.userAgent,
+                                                                      range: downloaded...(downloaded + chunk - 1))
+                        if result.data.isEmpty { break }
+                        try handle.write(contentsOf: result.data)
+                        downloaded += Int64(result.data.count)
+                        downloadBytes = downloaded
+                        if let t = result.totalLength, t > 0 { total = t }
+                        statusLabel.text = "正在下载 \(Int(downloaded / 1024 / 1024)) MB / \(Int(total / 1024 / 1024)) MB"
+                        Diagnostics.send(["stage": "download-chunk", "status": result.status,
+                                          "bytes": result.data.count, "total": total,
+                                          "downloaded": downloaded])
+                        if total > 0 && downloaded >= total { break }
+                        if result.data.count < Int(chunk) { break }
+                    }
                 }
                 try handle.close()
                 Diagnostics.send(["stage": "download-done", "bytes": downloaded, "total": total])

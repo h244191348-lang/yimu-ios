@@ -22,6 +22,7 @@
   let cues = [];
   let vttURL = null;
   let wantShowing = false;
+  let armHooked = false;
 
   const style = document.createElement('style');
   style.id = 'yimu-style';
@@ -98,16 +99,21 @@
         el.style.left = left + 'px';
         el.style.width = width + 'px';
         el.style.top = Math.max(0, Math.min(r.bottom - h, Math.max(0, vh - h))) + 'px';
-        el.style.visibility = inView ? 'visible' : 'hidden';
+        // 我们自己全屏时字幕由原生那条画（原生画的在画面正下方，永远跟得住）
+        el.style.visibility = (inView && !fsOn) ? 'visible' : 'hidden';
       }
       paint();
     }
     requestAnimationFrame(follow);
   }
 
-  // ================= 网页内自己放大 =================
-  // iOS 一旦把视频交给系统播放器，整个网页（包括字幕盖）都被盖住，字幕就没了。
-  // 所以我们自己放大：视频铺满视口，字幕盖照样压在它上面。
+  // ================= 全屏：交给系统播放器，字幕靠 <track> 跟着走 =================
+  // WatchTranslate 那套的关键不是自己画字幕，而是把译文挂成一条 <track> 字幕轨：
+  // 点网页播放器的全屏 → 跳系统全屏 → 系统播放器自己认这条轨、自己把字幕画出来，
+  // 所以字幕全程跟着画面走。我们就照这个来。
+  //
+  // 但网页里那层盖在系统全屏里是看不见的，所以进全屏前要把轨切成 showing，
+  // 退出全屏再切回 hidden（平时由页面里那层盖显示，样式更好看）。
   let fsHome = null, fsNext = null, fsOn = false;
 
   function cssFullscreen(on) {
@@ -137,6 +143,8 @@
       document.documentElement.style.setProperty('overflow', 'hidden');
       try { const p = video.play(); if (p && p.catch) p.catch(function () {}); } catch (e) {}
       try { document.dispatchEvent(new Event('fullscreenchange')); } catch (e) {}
+      // 网页内全屏（备用路线）：告诉原生把界面收起来，字幕交给原生那条画
+      nativePost({ t: 'fullscreen', on: true });
     } else {
       if (!fsOn) return;
       fsOn = false;
@@ -151,41 +159,54 @@
       if (mask) mask.remove();
       document.documentElement.style.removeProperty('overflow');
       try { document.dispatchEvent(new Event('fullscreenchange')); } catch (e) {}
+      nativePost({ t: 'fullscreen', on: false });
     }
+    paint();
   }
 
-  // 拦下 iOS 的原生全屏，改成网页内自己放大。
-  // 原生全屏一开始，网页就被系统播放器盖住了 —— 那时字幕怎么画都没用。
-  function hijackFullscreen() {
+  // 全屏时不劫持系统的：让它自己跳系统全屏，字幕由系统播放器读 <track> 画出来。
+  // 只在 iPad 上有意义的 Fullscreen API 换成网页内全屏（iPhone 没有这个 API）。
+  function watchFullscreen() {
     const proto = window.HTMLVideoElement && window.HTMLVideoElement.prototype;
     if (!proto) return;
     if (!proto.__yimuFsHijack) {
       proto.__yimuFsHijack = true;
-      if (proto.webkitEnterFullscreen) {
-        proto.webkitEnterFullscreen = function () { cssFullscreen(true); };
-      }
       if (proto.requestFullscreen) {
         proto.requestFullscreen = function () { cssFullscreen(true); return Promise.resolve(); };
       }
       if (proto.exitFullscreen) {
-        const realExit = proto.exitFullscreen;
-        proto.exitFullscreen = function () {
-          cssFullscreen(false);
-          try { return realExit.call(this); } catch (e) { return Promise.resolve(); }
-        };
-      }
-      if (proto.webkitExitFullscreen) {
-        const realWebkitExit = proto.webkitExitFullscreen;
-        proto.webkitExitFullscreen = function () {
-          cssFullscreen(false);
-          try { return realWebkitExit.call(this); } catch (e) {}
-        };
+        proto.exitFullscreen = function () { cssFullscreen(false); return Promise.resolve(); };
       }
     }
-    if (video) {
-      try { video.webkitEnterFullscreen = function () { cssFullscreen(true); }; } catch (e) {}
-      try { video.requestFullscreen = function () { cssFullscreen(true); return Promise.resolve(); }; } catch (e) {}
+  }
+
+  // 进系统全屏前就把字幕轨打开，系统播放器一接管就能画。
+  // 只认「全屏按钮」：页面上随便点一下就把轨打开，页面里会多出一条系统字幕，没必要。
+  function armForNativeFullscreen(event) {
+    if (wantShowing) return;
+    let hit = false;
+    let el = event && event.target;
+    for (let i = 0; el && i < 4; i++, el = el.parentElement) {
+      const id = el.id || '';
+      const cls = (el.getAttribute && el.getAttribute('class')) || '';
+      const aria = (el.getAttribute && el.getAttribute('aria-label')) || '';
+      const s = (id + ' ' + cls + ' ' + aria).toLowerCase();
+      if (s.indexOf('fullscreen') >= 0 || s.indexOf('full-screen') >= 0
+          || s.indexOf('full_screen') >= 0 || s.indexOf('全屏') >= 0) {
+        hit = true;
+        break;
+      }
     }
+    if (!hit) return;
+    wantShowing = true;
+    applyMode();
+    // 万一用户没点全屏（只是个普通点击），2.5 秒后收回去
+    setTimeout(function () {
+      if (!video || !video.webkitDisplayingFullscreen) {
+        wantShowing = false;
+        applyMode();
+      }
+    }, 2500);
   }
 
   function stamp(t) {
@@ -209,6 +230,8 @@
       track.kind = 'subtitles';
       track.srclang = 'zh';
       track.label = '中文';
+      // default：系统播放器默认就选中这条轨，用户不用再点一下 CC
+      track.setAttribute('default', '');
       video.appendChild(track);
       track.addEventListener('load', applyMode);
     }
@@ -217,11 +240,15 @@
       const text = (c.zh || '') + (c.src ? '\n' + c.src : '');
       body += stamp(c.s) + ' --> ' + stamp(c.e) + '\n' + text + '\n\n';
     }
-    const url = URL.createObjectURL(new Blob([body], { type: 'text/vtt' }));
-    track.src = url;
+    // src 必须是系统播放器也读得到的地址。
+    // blob: URL 属于网页渲染进程，系统播放器在另一个进程里取不到，
+    // 所以用 data: URL（自包含），全屏时它自己就能把字幕画出来。
+    const url = 'data:text/vtt;charset=utf-8,' + encodeURIComponent(body);
+    if (vttURL !== url) {
+      track.src = url;
+      vttURL = url;
+    }
     applyMode();
-    if (vttURL) setTimeout(() => { try { URL.revokeObjectURL(vttURL); } catch (e) {} }, 4000);
-    vttURL = url;
   }
 
   function paint() {
@@ -264,7 +291,7 @@
     overlay = null;
     ensureOverlay();
     rebuildTrack();
-    hijackFullscreen();
+    watchFullscreen();
     // 视频不在当前视口里就滚过去，省得用户自己找
     try {
       const vr = video.getBoundingClientRect();
@@ -273,20 +300,25 @@
         video.scrollIntoView({ block: 'center', inline: 'center' });
       }
     } catch (e) {}
-    // 原生全屏：网页会被系统播放器整个盖住，字幕就没了。
-    // 马上退出来，改成网页内自己放大。
+    // 进系统全屏：把字幕轨切成 showing，系统播放器自己画字幕（WatchTranslate 那套）。
+    // 网页里那层盖在系统全屏里看不见，全靠这条轨。
     video.addEventListener('webkitbeginfullscreen', () => {
-      try { if (track && track.track) track.track.mode = 'hidden'; } catch (e) {}
-      try { if (video.webkitExitFullscreen) video.webkitExitFullscreen(); } catch (e) {}
-      setTimeout(() => {
-        try { if (video.webkitExitFullscreen) video.webkitExitFullscreen(); } catch (e) {}
-        cssFullscreen(true);
-      }, 180);
+      wantShowing = true;
+      applyMode();
+      try { document.dispatchEvent(new Event('fullscreenchange')); } catch (e) {}
     });
     video.addEventListener('webkitendfullscreen', () => {
-      try { if (track && track.track) track.track.mode = 'hidden'; } catch (e) {}
+      wantShowing = false;
+      applyMode();
       paint();
     });
+    // 用户点播放器的全屏按钮之前，先把轨打开 ——
+    // 系统播放器是那一刻才创建的，它读的就是这个状态。
+    if (!armHooked) {
+      armHooked = true;
+      document.addEventListener('touchend', armForNativeFullscreen, true);
+      document.addEventListener('click', armForNativeFullscreen, true);
+    }
     video.addEventListener('timeupdate', paint);
     video.addEventListener('seeked', paint);
     video.addEventListener('play', paint);
@@ -664,6 +696,8 @@
   window[MARK] = {
     attach,
     cssFullscreen,
+    // 原生那边按「退出全屏」时调用
+    exitFullscreen() { cssFullscreen(false); },
     // 原生侧问：字幕盖此刻在不在画面上、视频在不在眼前
     state() {
       const visible = video ? (function () {
