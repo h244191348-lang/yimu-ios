@@ -479,6 +479,9 @@
 
   // 影子元素：另开一个 video 播同一份地址，专门用来收音。
   // 正在播的那个一个字都不碰，所以声音绝对不会被影响。
+  // useCORS=true 时带 crossOrigin='anonymous'：服务器给 CORS 头的话，
+  // 数据是干净的，能实时收音；不给的话这个元素根本加载不了，
+  // 我们就知道这条路走不通，马上转「下载文件」。
   function makeGhost(url, useCORS) {
     const g = document.createElement('video');
     g.muted = true;
@@ -560,18 +563,25 @@
 
       let target = video;
       if (!clean) {
-        // 数据是污染的：绝不能接正在播的那个（接了它就会被静音），
-        // 另开一个影子去收音，正片的声音一根汗毛都不动。
-        const ghost = makeGhost(mediaURL, false);
+        // 跨域：绝不能接正在播的那个（接了它就会被静音），
+        // 另开一个「影子」去收音，正片的声音一根汗毛都不动。
+        //
+        // 关键：影子要带 crossOrigin='anonymous'。
+        // 这样服务器给不给 Access-Control-Allow-Origin 试一次就知道：
+        //   能播 -> 数据是干净的，能实时收音（零下载，最快）
+        //   播不了 -> 这个站不给 CORS，页面内收音这条路根本走不通，
+        //              马上告诉原生去走「下载文件」那条路，别在这儿干等十几秒。
+        const ghost = makeGhost(mediaURL, true);
         document.body.appendChild(ghost);
-        const playable = await waitPlayable(ghost, 8000);
+        const playable = await waitPlayable(ghost, 6000);
         if (!playable) {
           try { ghost.removeAttribute('src'); ghost.load(); ghost.remove(); } catch (e) {}
-          throw new Error('ghost-cannot-load');
+          throw new Error('no-cors');
         }
         try { await ghost.play(); } catch (e) {}
         tapEl = ghost;
         target = ghost;
+        tapMode = 'ghost-cors';
       }
 
       const source = ctx.createMediaElementSource(target);
@@ -596,9 +606,12 @@
     } catch (e) {
       tapOn = false; tapStarting = false;
       try { if (ctx) await ctx.close(); } catch (e2) {}
+      const msg = String((e && e.message) || e);
       nativePost({
-        t: 'tap', state: 'failed', why: 'start-failed',
-        text: String((e && e.message) || e), mode: tapMode, cors: tapCors
+        t: 'tap', state: 'failed',
+        // no-cors：这个站不给 CORS，页面内收音没戏，原生那边别等了，直接下载
+        why: msg === 'no-cors' ? 'no-cors' : 'start-failed',
+        text: msg, mode: tapMode, cors: tapCors
       });
       tapHookGesture();
     }
@@ -714,6 +727,9 @@
       })() : false;
       return {
         videoRect: rectOf(video),
+        // 页面视口尺寸（CSS 像素）：原生那边用它算网页的缩放比
+        innerW: Math.round(window.innerWidth || 0),
+        innerH: Math.round(window.innerHeight || 0),
         overlayVisible: !!(overlay && overlay.style.visibility !== 'hidden' && overlay.style.opacity !== '0'),
         cssFullscreen: fsOn,
         videoVisible: visible

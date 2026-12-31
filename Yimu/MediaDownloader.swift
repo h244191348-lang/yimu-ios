@@ -138,7 +138,24 @@ enum MediaDownloader {
 
     /// 和 decodeAudio 一样，但把诊断信息一并带回来
     static func decodeReport(file: URL, from start: Double = 0, seconds: Double = 0) async throws -> DecodeReport {
-        let asset = AVURLAsset(url: file)
+        try await decodeReport(asset: AVURLAsset(url: file), from: start, seconds: seconds)
+    }
+
+    /// 直接从远端地址取音（HLS 之类没法整份下下来的）。
+    /// headers 带上浏览器的 UA / Referer / Cookie，防盗链的站要靠这些。
+    static func decodeReport(remote url: URL,
+                             headers: [String: String],
+                             from start: Double = 0,
+                             seconds: Double = 0) async throws -> DecodeReport {
+        var options: [String: Any] = [:]
+        if !headers.isEmpty {
+            // AVURLAsset 认这个私有键来带请求头（带防盗链的站必须有 UA/Referer）
+            options["AVURLAssetHTTPHeaderFieldsKey"] = headers
+        }
+        return try await decodeReport(asset: AVURLAsset(url: url, options: options), from: start, seconds: seconds)
+    }
+
+    private static func decodeReport(asset: AVURLAsset, from start: Double, seconds: Double) async throws -> DecodeReport {
         let tracks = try await asset.loadTracks(withMediaType: .audio)
         guard let track = tracks.first else { throw MediaError.noAudioTrack }
         var trackDuration = 0.0
