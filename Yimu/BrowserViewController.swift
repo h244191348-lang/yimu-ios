@@ -1113,16 +1113,28 @@ final class BrowserViewController: UIViewController {
             return false
         }
         LibraryPaths.ensure()
-        // 先把片库记录建起来（段缓存挂在它的 id 上，跟老路一致）
+        // 片库里已经有这条视频的记录就复用（上一轮可能没下完）；
+        // 没有就按 path 生成一个**固定 id** 新建 —— id 固定，段缓存才能跨轮次接得上
         let name = "\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(6)).mp4"
         let file = LibraryPaths.video.appendingPathComponent(name)
-        FileManager.default.createFile(atPath: file.path, contents: nil)
-        let entry = VideoLibrary.shared.register(title: title,
+        var entry: LibraryEntry
+        if var old = VideoLibrary.shared.entries.first(where: { $0.sourcePath == path }) {
+            // 上一轮那个文件要么没了、要么没下完（byteSize 还是 0），都换个新的重下
+            try? FileManager.default.removeItem(at: old.videoURL)
+            old.fileName = name
+            old.byteSize = 0
+            VideoLibrary.shared.update(old)
+            entry = old
+        } else {
+            entry = VideoLibrary.shared.register(title: title,
                                                  sourceURL: info.url.absoluteString,
                                                  sourcePath: path,
                                                  fileName: name,
                                                  byteSize: 0,
-                                                 duration: info.duration)
+                                                 duration: info.duration,
+                                                 id: LibraryStableId.forPath(path))
+        }
+        FileManager.default.createFile(atPath: file.path, contents: nil)
         currentEntry = entry
         playerButton.isEnabled = true
 

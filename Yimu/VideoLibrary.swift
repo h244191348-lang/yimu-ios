@@ -51,6 +51,22 @@ struct Caption: Codable {
     let src: String
 }
 
+/// 按 path 生成一个固定的 id。
+///
+/// 2.17 走「只取音」这条路时，片库记录要先建起来（段缓存挂在 id 上），
+/// 但整份视频是后台下的、可能中断重来 —— id 必须稳定，
+/// 否则每跑一轮换一个 id，段缓存就接不上了（等于每次从头译一遍）。
+enum LibraryStableId {
+    static func forPath(_ path: String) -> String {
+        var h: UInt64 = 0xcbf2_9ce4_8422_2325
+        for b in path.utf8 {
+            h ^= UInt64(b)
+            h = h &* 0x0000_0100_0000_01b3
+        }
+        return "p" + String(h, radix: 16)
+    }
+}
+
 /// 片库里的一条：一个视频文件 + 它已译出的字幕
 struct LibraryEntry: Codable {
     let id: String
@@ -98,17 +114,24 @@ final class VideoLibrary {
         entries = list
     }
 
-    /// 同一个视频（直链 path 相同）已经下过并且文件还在，就复用，别再下一遍
+    /// 同一个视频（直链 path 相同）已经**完整**下过并且文件还在，就复用，别再下一遍
+    ///
+    /// byteSize > 0 = 这份视频确实下完了。
+    /// 2.17 的「只取音」是边译边在后台下原片的，下到一半的记录 byteSize 还是 0 ——
+    /// 那种文件不能拿来解码（moov 还在文件末尾，根本没下到），
+    /// 要是当完整文件用，每一段都会解不出声音、被记成空段，字幕就永远不出来了。
     func entry(matchingPath path: String) -> LibraryEntry? {
         entries.first {
-            $0.sourcePath == path && FileManager.default.fileExists(atPath: $0.videoURL.path)
+            $0.sourcePath == path && $0.byteSize > 0
+                && FileManager.default.fileExists(atPath: $0.videoURL.path)
         }
     }
 
     @discardableResult
     func register(title: String, sourceURL: String, sourcePath: String,
-                  fileName: String, byteSize: Int64, duration: Double) -> LibraryEntry {
-        let entry = LibraryEntry(id: UUID().uuidString,
+                  fileName: String, byteSize: Int64, duration: Double,
+                  id: String? = nil) -> LibraryEntry {
+        let entry = LibraryEntry(id: id ?? UUID().uuidString,
                                  title: title.isEmpty ? "未命名视频" : title,
                                  sourcePath: sourcePath,
                                  sourceURL: sourceURL,
