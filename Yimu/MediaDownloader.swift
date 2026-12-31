@@ -137,16 +137,9 @@ enum MediaDownloader {
                                       range: 0...(headSize - 1))
         let ftyp = Mp4Parser.ftypBox(in: head.data)
 
-        if head.status == 200 {
-            // 服务器不理 Range：整份都下来了，直接在里面找 moov
-            guard let moov = Mp4Parser.findMoovInHead(head.data),
-                  moov.start + moov.totalSize <= head.data.count else {
-                throw Mp4Error.moovNotFound
-            }
-            let body = head.data.subdata(in: moov.bodyStart..<(moov.bodyStart + moov.bodySize))
-            let track = try Mp4Parser.parseMoov(body)
-            return Mp4AudioSource(track: track, ftyp: ftyp)
-        }
+        // 服务器不理 Range（回 200 而不是 206）的话，后面每一段都拿不到
+        // 「只要那几个字节」，这条路根本走不通 —— 直接报错退回整份下载。
+        // （要是这里硬着头皮走下去，每一段都会被当成空段，字幕全空还看不出原因。）
         guard head.status == 206 else { throw MediaError.rangeIgnored(head.status) }
 
         // 头部里就有 moov（faststart）
