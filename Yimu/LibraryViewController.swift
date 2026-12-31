@@ -3,7 +3,7 @@
 import UIKit
 
 @MainActor
-final class LibraryViewController: UIViewController {
+final class LibraryViewController: UIViewController, UITableViewDataSource, UITableViewDelegate {
 
     private let table = UITableView(frame: .zero, style: .insetGrouped)
     private var entries: [LibraryEntry] = []
