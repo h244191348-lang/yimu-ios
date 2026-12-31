@@ -86,6 +86,9 @@ final class LibraryViewController: UIViewController, UITableViewDataSource, UITa
         sheet.addAction(UIAlertAction(title: "导出带字幕成品", style: .default) { [weak self] _ in
             self?.export(entry)
         })
+        sheet.addAction(UIAlertAction(title: "只导出字幕文件 (.srt)", style: .default) { [weak self] _ in
+            self?.exportSRT(entry)
+        })
         sheet.addAction(UIAlertAction(title: "存到文件（原片）", style: .default) { [weak self] _ in
             self?.shareOriginal(entry)
         })
@@ -115,7 +118,15 @@ final class LibraryViewController: UIViewController, UITableViewDataSource, UITa
         let dur = entry.duration > 0 ? "\(Int(entry.duration) / 60)分\(Int(entry.duration) % 60)秒" : "时长未知"
         let end = entry.subtitleEnd
         let progress = end > 0 ? "已译到 \(Int(end) / 60)分\(Int(end) % 60)秒" : "还没字幕"
-        return String(format: "%.1f MB · %@ · 字幕 %d 句（%@）", mb, dur, entry.cues.count, progress)
+        // 2.16：段缓存落在磁盘上，这里读出来看预译到第几段了
+        let book = SegmentBook.load(for: entry.id)
+        let done = book.segments.count
+        let total = book.duration > 0 ? Int(ceil(book.duration / Segment.length)) : 0
+        var extra = ""
+        if total > 0 && done > 0 {
+            extra = done >= total ? " · 整片已译完" : " · 预译 \(done)/\(total) 段"
+        }
+        return String(format: "%.1f MB · %@ · 字幕 %d 句（%@）%@", mb, dur, entry.cues.count, progress, extra)
     }
 
     // MARK: - 动作
@@ -156,6 +167,26 @@ final class LibraryViewController: UIViewController, UITableViewDataSource, UITa
                 self.busy.hide()
                 self.alert(error.localizedDescription)
             }
+        }
+    }
+
+    /// 只导出字幕文件（不烧录）。
+    /// 对应 WatchTranslate 的 "one export gives you subtitles for the whole video"：
+    /// 预译全片做完后，一次导出就是整片的字幕。
+    private func exportSRT(_ entry: LibraryEntry) {
+        guard !entry.cues.isEmpty else {
+            alert("这个视频还没有字幕，导不出来。\n先译一次，或者用「预译」把整片译完。")
+            return
+        }
+        let name = entry.productName + ".srt"
+        let url = LibraryPaths.product.appendingPathComponent(name)
+        LibraryPaths.ensure()
+        let text = SubtitleExporter.srtText(entry.cues)
+        do {
+            try text.write(to: url, atomically: true, encoding: .utf8)
+            share([url])
+        } catch {
+            alert("导出失败：\(error.localizedDescription)")
         }
     }
 

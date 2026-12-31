@@ -135,10 +135,11 @@ final class VideoLibrary {
         try? data.write(to: entry.recordURL, options: .atomic)
     }
 
-    /// 删一条：原片 + 记录 + 这条做出来的成品
+    /// 删一条：原片 + 记录 + 段缓存 + 这条做出来的成品
     func remove(_ entry: LibraryEntry) {
         try? FileManager.default.removeItem(at: entry.videoURL)
         try? FileManager.default.removeItem(at: entry.recordURL)
+        SegmentBook.remove(for: entry.id)
         for f in productFiles(for: entry) {
             try? FileManager.default.removeItem(at: f)
         }
