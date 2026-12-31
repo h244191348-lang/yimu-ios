@@ -81,13 +81,14 @@ enum SubtitleExporter {
             renderSize = CGSize(width: 640, height: 360)
         }
 
-        let instruction = AVMutableVideoCompositionLayerInstruction(assetTrack: compVideo)
-        instruction.setTransform(transform, at: .zero)
+        let layerInstruction = AVMutableVideoCompositionLayerInstruction(assetTrack: compVideo)
+        layerInstruction.setTransform(transform, at: .zero)
 
         let videoComposition = AVMutableVideoComposition()
         videoComposition.renderSize = renderSize
         videoComposition.frameDuration = CMTime(value: 1, timescale: 30)
-        videoComposition.instructions = [instruction]
+        // 协议数组不接受隐式上转，得显式写一次
+        videoComposition.instructions = [layerInstruction as AVVideoCompositionInstructionProtocol]
 
         // 字幕层：每条字幕一张图，贴在画面底部
         let parent = CALayer()
