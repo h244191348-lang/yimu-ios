@@ -122,7 +122,7 @@
   //
   // 但网页里那层盖在系统全屏里是看不见的，所以进全屏前要把轨切成 showing，
   // 退出全屏再切回 hidden（平时由页面里那层盖显示，样式更好看）。
-  let fsHome = null, fsNext = null, fsOn = false;
+  let fsHome = null, fsNext = null, fsOn = false, fsDispatching = false;
 
   function cssFullscreen(on) {
     if (!video) return;
@@ -154,7 +154,9 @@
         try { document.body.appendChild(overlay); } catch (e) {}
       }
       try { const p = video.play(); if (p && p.catch) p.catch(function () {}); } catch (e) {}
-      try { document.dispatchEvent(new Event('fullscreenchange')); } catch (e) {}
+      // 我们自己派发的 fullscreenchange，监听它的人别被绕进去
+      try { fsDispatching = true; document.dispatchEvent(new Event('fullscreenchange')); } catch (e) {}
+      finally { fsDispatching = false; }
       // 网页内全屏（备用路线）：告诉原生把界面收起来，字幕交给原生那条画
       nativePost({ t: 'fullscreen', on: true });
     } else {
@@ -170,7 +172,8 @@
       const mask = document.getElementById('yimu-fs-mask');
       if (mask) mask.remove();
       document.documentElement.style.removeProperty('overflow');
-      try { document.dispatchEvent(new Event('fullscreenchange')); } catch (e) {}
+      try { fsDispatching = true; document.dispatchEvent(new Event('fullscreenchange')); } catch (e) {}
+      finally { fsDispatching = false; }
       nativePost({ t: 'fullscreen', on: false });
     }
     paint();
@@ -205,6 +208,19 @@
     }
     if (proto.webkitExitFullscreen) {
       proto.webkitExitFullscreen = function () { cssFullscreen(false); };
+    }
+    // 2.25：页面退出全屏有两条路。video 上的 exitFullscreen / webkitExitFullscreen
+    // 上面已经接管了；还有 document.exitFullscreen() —— 这条以前没管。
+    // 页面一点「退出全屏」，我们自己的 CSS 全屏还挂着，
+    // 而页面自己的退出按钮早被铺满的 video 盖住了，人就卡在全屏里出不来。
+    if (document.exitFullscreen) {
+      document.exitFullscreen = function () { cssFullscreen(false); return Promise.resolve(); };
+    }
+    // documentElement.requestFullscreen()（整页全屏）也归我们管
+    if (window.Element && window.Element.prototype && window.Element.prototype.requestFullscreen
+        && !window.Element.prototype.__yimuFsHijack) {
+      window.Element.prototype.__yimuFsHijack = true;
+      window.Element.prototype.requestFullscreen = function () { cssFullscreen(true); return Promise.resolve(); };
     }
   }
 

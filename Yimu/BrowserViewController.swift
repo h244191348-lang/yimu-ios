@@ -65,6 +65,8 @@ final class BrowserViewController: UIViewController {
     private var tapRoute = ""
     private var tapWhy = ""
     private var tapDiag: [String: Any] = [:]
+    // 2.25：页面诊断常驻推送用的时间戳
+    private var lastPageDiag = Date()
     private var downloadBytes: Int64 = 0
     private var downloadDecodeUntil: Double = -1
 
@@ -273,6 +275,18 @@ final class BrowserViewController: UIViewController {
     private func tickCaption() async {
         let now = await currentTime()
         updateNativeCaption(now: now)
+        // 2.25：页面现场状态改成常驻推送。
+        // 以前这条只在「预译循环」里发，缓存一命中预译 0.2 秒就结束，
+        // 于是诊断全瞎 —— 全屏字幕在不在、字幕盖挂在哪、视口多大，都看不到
+        // （2.24 那次查全屏就是这么查了半天）。
+        // 现在挂在常驻的字幕刷新上，每 5 秒一份，跟有没有在翻译无关。
+        if Date().timeIntervalSince(lastPageDiag) > 5 {
+            lastPageDiag = Date()
+            if let diag = await pageDiag() {
+                tapDiag = diag
+                Diagnostics.send(["stage": "page-diag", "diag": diag, "sent": engine.sentCount])
+            }
+        }
     }
 
     /// 转屏：字幕条是按 frame 摆的，Auto Layout 不会替它挪位置 ——
@@ -1048,21 +1062,12 @@ final class BrowserViewController: UIViewController {
         // 边看边解：按视频当前播放位置往后解。
         // 字幕时间就是文件里的时间，也就是画面时间 —— 严格对齐，不追不赶。
         var desktopChecked = false
-        var lastDiag = Date()
         let lang = language
         // 同时最多处理几段。台式机是本地模型，再多也是排队，
         // 2 段 x 段内 3 块并发 = 6 个请求在飞。
         let maxConcurrentSegments = 2
         while !Task.isCancelled {
             let now = await currentTime()
-            // 页面里字幕盖的状态也要看着：它要是没画出来，原生那条顶上
-            if Date().timeIntervalSince(lastDiag) > 5 {
-                lastDiag = Date()
-                if let diag = await pageDiag() {
-                    tapDiag = diag
-                    Diagnostics.send(["stage": "page-diag", "diag": diag, "sent": engine.sentCount])
-                }
-            }
             if !desktopChecked {
                 desktopChecked = true
                 var ok = false
