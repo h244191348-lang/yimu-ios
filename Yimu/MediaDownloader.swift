@@ -4,6 +4,12 @@
 //   1. 防盗链的站要求 Referer / 浏览器 UA / Cookie，AVURLAsset 那套私有键不好排查；
 //   2. 出了错只会给一个 -11838「操作已停止」，看不出到底 403 还是超时。
 // 用 URLSession 自己发请求，状态码、响应头、每个字节都能拿到，出了问题看得见。
+//
+// 2.17 新增：只取音。
+//   不再等整个视频（47 MB）下完才开始译字幕：
+//   先 Range 拉头尾拿到 moov（采样表），算出「这一段音频在文件的哪几个字节」，
+//   只拉那几个字节回来重封装成一个小 mp4，AVAssetReader 照样能解。
+//   服务器不支持 Range、或者 moov 拿不到，就退回整份下载（原来的路）。
 import AVFoundation
 import Foundation
 
@@ -113,6 +119,92 @@ enum MediaDownloader {
         return parts.sorted { $0.0 < $1.0 }
     }
 
+    // MARK: - 2.17：只取音（不下整个视频）
+
+    /// 探测：这个源能不能「只取音」。
+    ///
+    /// 需要两件事：
+    ///   1. 服务器支持 Range（能只要文件的某几个字节）；
+    ///   2. 能拿到 moov（采样表都在 moov 里）—— 大多数 mp4 的 moov 在文件末尾，
+    ///      所以先拉头（faststart 的站点一次就够），不行再拉尾。
+    static func probeAudioSource(url: URL,
+                                 cookieHeader: String?,
+                                 referer: String,
+                                 userAgent: String) async throws -> Mp4AudioSource {
+        let headSize: Int64 = 512 * 1024
+        let head = try await fetchRaw(url: url, cookieHeader: cookieHeader,
+                                      referer: referer, userAgent: userAgent,
+                                      range: 0...(headSize - 1))
+        let ftyp = Mp4Parser.ftypBox(in: head.data)
+
+        if head.status == 200 {
+            // 服务器不理 Range：整份都下来了，直接在里面找 moov
+            guard let moov = Mp4Parser.findMoovInHead(head.data),
+                  moov.start + moov.totalSize <= head.data.count else {
+                throw Mp4Error.moovNotFound
+            }
+            let body = head.data.subdata(in: moov.bodyStart..<(moov.bodyStart + moov.bodySize))
+            let track = try Mp4Parser.parseMoov(body)
+            return Mp4AudioSource(track: track, ftyp: ftyp)
+        }
+        guard head.status == 206 else { throw MediaError.rangeIgnored(head.status) }
+
+        // 头部里就有 moov（faststart）
+        if let moov = Mp4Parser.findMoovInHead(head.data),
+           moov.start + moov.totalSize <= head.data.count {
+            let body = head.data.subdata(in: moov.bodyStart..<(moov.bodyStart + moov.bodySize))
+            if let track = try? Mp4Parser.parseMoov(body) {
+                return Mp4AudioSource(track: track, ftyp: ftyp)
+            }
+        }
+
+        // moov 在文件末尾：拉尾部
+        guard let total = head.totalLength, total > 0 else { throw Mp4Error.moovNotFound }
+        let tailSize = min(total, Int64(512 * 1024))
+        let tailStart = total - tailSize
+        let tail = try await fetchRaw(url: url, cookieHeader: cookieHeader,
+                                      referer: referer, userAgent: userAgent,
+                                      range: tailStart...(total - 1))
+        guard tail.status == 206 else { throw MediaError.rangeIgnored(tail.status) }
+        guard let found = Mp4Parser.findMoovInTail(tail.data) else { throw Mp4Error.moovNotFound }
+
+        var moovBytes: Data
+        if found.headerIndex + found.totalSize <= tail.data.count {
+            moovBytes = tail.data.subdata(in: found.headerIndex..<(found.headerIndex + found.totalSize))
+        } else {
+            // moov 比尾部缓冲还大（长片子的采样表很大）：按算出来的位置精确再拉一次
+            let s = tailStart + Int64(found.headerIndex)
+            let r = try await fetchRaw(url: url, cookieHeader: cookieHeader,
+                                       referer: referer, userAgent: userAgent,
+                                       range: s...(s + Int64(found.totalSize) - 1))
+            guard r.status == 206 else { throw MediaError.rangeIgnored(r.status) }
+            moovBytes = r.data
+        }
+        guard let body = Mp4Parser.body(ofBox: moovBytes) else { throw Mp4Error.moovNotFound }
+        let track = try Mp4Parser.parseMoov(body)
+        return Mp4AudioSource(track: track, ftyp: ftyp)
+    }
+
+    /// 只取 [from, from+seconds) 这段音频，重封装成一个能解码的小 mp4
+    static func fetchAudioOnly(url: URL,
+                               cookieHeader: String?,
+                               referer: String,
+                               userAgent: String,
+                               source: Mp4AudioSource,
+                               from: Double,
+                               seconds: Double) async throws -> Data {
+        let track = source.track
+        guard let range = track.range(from: from, seconds: seconds) else { throw Mp4Error.badRange }
+        let idx = track.sampleIndices(from: from, seconds: seconds)
+        guard !idx.isEmpty else { throw Mp4Error.badRange }
+        let res = try await fetchRaw(url: url, cookieHeader: cookieHeader,
+                                     referer: referer, userAgent: userAgent,
+                                     range: range.offset...(range.end - 1))
+        guard res.status == 206 else { throw MediaError.rangeIgnored(res.status) }
+        return try Mp4Remuxer.build(ftyp: source.ftyp, track: track, sampleIndices: idx,
+                                    payload: res.data, payloadBase: range.offset)
+    }
+
     /// 把下到的字节写成一个临时文件
     static func writeTemp(_ data: Data, name: String = "yimu-media") throws -> URL {
         let dir = FileManager.default.temporaryDirectory
@@ -137,8 +229,14 @@ enum MediaDownloader {
     }
 
     /// 和 decodeAudio 一样，但把诊断信息一并带回来
-    static func decodeReport(file: URL, from start: Double = 0, seconds: Double = 0) async throws -> DecodeReport {
-        try await decodeReport(asset: AVURLAsset(url: file), from: start, seconds: seconds)
+    ///
+    /// - cueBase: 文件时间轴的 0 点对应原片的第几秒。
+    ///   「只取音」重封装出来的小 mp4，0 点就是这一段在原片里的起点，
+    ///   字幕时间要按这个基准算，不然字幕会整体偏移 30 秒。
+    static func decodeReport(file: URL, from start: Double = 0, seconds: Double = 0,
+                              cueBase: Double? = nil, label: String? = nil) async throws -> DecodeReport {
+        try await decodeReport(asset: AVURLAsset(url: file), from: start, seconds: seconds,
+                               cueBase: cueBase, label: label)
     }
 
     /// 直接从远端地址取音（HLS 之类没法整份下下来的）。
@@ -155,7 +253,8 @@ enum MediaDownloader {
         return try await decodeReport(asset: AVURLAsset(url: url, options: options), from: start, seconds: seconds)
     }
 
-    private static func decodeReport(asset: AVURLAsset, from start: Double, seconds: Double) async throws -> DecodeReport {
+    private static func decodeReport(asset: AVURLAsset, from start: Double, seconds: Double,
+                                     cueBase: Double? = nil, label: String? = nil) async throws -> DecodeReport {
         let tracks = try await asset.loadTracks(withMediaType: .audio)
         guard let track = tracks.first else { throw MediaError.noAudioTrack }
         var trackDuration = 0.0
@@ -183,7 +282,7 @@ enum MediaDownloader {
         guard reader.startReading() else { throw reader.error ?? MediaError.noAudioTrack }
         var pcm = Data()
         while reader.status == .reading, let buffer = output.copyNextSampleBuffer() {
-            if Task.isCancelled { reader.cancelReading(); return DecodeReport(segments: [], pcmBytes: 0, peak: 0, trackDuration: trackDuration, trackCount: tracks.count, window: windowText(start, seconds)) }
+            if Task.isCancelled { reader.cancelReading(); return DecodeReport(segments: [], pcmBytes: 0, peak: 0, trackDuration: trackDuration, trackCount: tracks.count, window: label ?? windowText(start, seconds)) }
             guard let block = CMSampleBufferGetDataBuffer(buffer) else { continue }
             let length = CMBlockBufferGetDataLength(block)
             guard length > 0 else { continue }
@@ -197,10 +296,10 @@ enum MediaDownloader {
         }
         if reader.status == .failed { throw reader.error ?? MediaError.noAudioTrack }
         let peak = AudioExtractor.peak(pcm: pcm)
-        let segments = AudioExtractor.segment(pcm: pcm, start: start)
+        let segments = AudioExtractor.segment(pcm: pcm, start: cueBase ?? start)
         return DecodeReport(segments: segments, pcmBytes: pcm.count, peak: peak,
                              trackDuration: trackDuration, trackCount: tracks.count,
-                             window: windowText(start, seconds))
+                             window: label ?? windowText(start, seconds))
     }
 
     private static func windowText(_ start: Double, _ seconds: Double) -> String {

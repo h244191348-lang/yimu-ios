@@ -27,7 +27,8 @@ enum LibraryPaths {
         let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
         for f in files {
             let n = f.lastPathComponent
-            if n.hasPrefix("yimu-full-") || n.hasPrefix("yimu-stream-") || n.hasPrefix("yimu-media-") {
+            if n.hasPrefix("yimu-full-") || n.hasPrefix("yimu-stream-") || n.hasPrefix("yimu-media-")
+                || n.hasPrefix("yimu-seg-") || n.hasPrefix("yimu-probe") {
                 try? FileManager.default.removeItem(at: f)
             }
         }

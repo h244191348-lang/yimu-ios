@@ -85,6 +85,16 @@ func yimuDescribe(_ error: Error) -> String {
     return "出错了：\(error.localizedDescription) \(tail)"
 }
 
+/// 一段音频从哪儿来
+enum SegmentAudioSource {
+    /// 本地已经下好的整个视频文件（老路：整份下载 + 按时间窗解码）
+    case local(URL)
+    /// HLS 之类没法整份下下来的，直接从远端地址取
+    case remote(URL, headers: [String: String])
+    /// 2.17：只取需要的音频字节（远端 mp4 + Range 请求 + 重封装）
+    case ranged(url: URL, cookieHeader: String?, referer: String, userAgent: String, source: Mp4AudioSource)
+}
+
 /// 段引擎：负责「一段一段地译」和「按段缓存」。
 @MainActor
 final class SegmentEngine {
@@ -175,17 +185,37 @@ final class SegmentEngine {
 
     // MARK: - 处理一段
 
-    /// 处理一段：解出这一段的音频 -> 切成小块送去识别 -> 结果按段缓存
+    /// 处理一段：解出这一段的音频 -> 切成小块送去识别 -> 结果按段缓存（老路）
     func process(index: Int, from: Double, file: URL, remote: Bool,
                  headers: [String: String]) async -> [Caption] {
+        let source: SegmentAudioSource = remote
+            ? .remote(file, headers: headers)
+            : .local(file)
+        return await process(index: index, from: from, source: source)
+    }
+
+    /// 处理一段（2.17 起按来源分叉）
+    func process(index: Int, from: Double, source: SegmentAudioSource) async -> [Caption] {
         let window = Segment.length
         var report: MediaDownloader.DecodeReport
         do {
-            if remote {
-                report = try await MediaDownloader.decodeReport(remote: file, headers: headers,
-                                                               from: from, seconds: window)
-            } else {
+            switch source {
+            case .local(let file):
                 report = try await MediaDownloader.decodeReport(file: file, from: from, seconds: window)
+            case .remote(let url, let headers):
+                report = try await MediaDownloader.decodeReport(remote: url, headers: headers,
+                                                                from: from, seconds: window)
+            case .ranged(let url, let cookieHeader, let referer, let userAgent, let src):
+                // 只拉这一段音频自己那几个字节，回来重封装成一个小 mp4 再解
+                let mp4 = try await MediaDownloader.fetchAudioOnly(url: url, cookieHeader: cookieHeader,
+                                                                 referer: referer, userAgent: userAgent,
+                                                                 source: src, from: from, seconds: window)
+                let tmp = try MediaDownloader.writeTemp(mp4, name: "yimu-seg-\(index)")
+                defer { try? FileManager.default.removeItem(at: tmp) }
+                // 这个小 mp4 的 0 点 = 这一段在原片里的起点，字幕时间要按它算
+                report = try await MediaDownloader.decodeReport(file: tmp, from: 0, seconds: 0,
+                                                                cueBase: from,
+                                                                label: "\(Int(from))s+\(Int(window))s")
             }
         } catch {
             Diagnostics.send(["stage": "decode-error", "segment": index,

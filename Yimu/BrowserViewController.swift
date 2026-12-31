@@ -802,6 +802,30 @@ final class BrowserViewController: UIViewController {
         if !identity.referer.isEmpty { remoteHeaders["Referer"] = identity.referer }
         if let h = mediaCookieHeader, !h.isEmpty { remoteHeaders["Cookie"] = h }
 
+        // 2.17：先探一下能不能「只取音」。
+        // 能的话就不用等整份视频下完才开始译字幕 —— 每一段只拉它自己那几个字节。
+        // 探不到（服务器不理 Range / moov 拿不到）就照旧走整份下载那条路。
+        if entry == nil && !isHLS {
+            if let src = try? await MediaDownloader.probeAudioSource(url: info.url,
+                                                                     cookieHeader: mediaCookieHeader,
+                                                                     referer: identity.referer,
+                                                                     userAgent: identity.userAgent) {
+                Diagnostics.send(["stage": "probe-audio-only", "ok": true,
+                                  "samples": src.track.samples.count,
+                                  "audioBytes": src.track.totalAudioBytes,
+                                  "trackDuration": src.track.duration])
+                if await runAudioOnly(pretranslate: pretranslate, info: info, source: src,
+                                      cookieHeader: mediaCookieHeader,
+                                      referer: identity.referer, userAgent: identity.userAgent,
+                                      title: title, path: path) {
+                    return
+                }
+                // 只取音这条路走不通（解不出声音）：照旧整份下载
+                Diagnostics.send(["stage": "audio-only-fallback", "ok": false])
+            }
+            Diagnostics.send(["stage": "probe-audio-only", "ok": false])
+        }
+
         do {
             if entry == nil && !isHLS {
                 // 整份只下一次。2.9 在这里出过一个 bug：下完又接着下，
@@ -922,110 +946,10 @@ final class BrowserViewController: UIViewController {
                 statusLabel.text = "已下载 \(Int(size / 1024 / 1024)) MB · 点右上角文件夹可导出带字幕的成品"
             }
 
-            // 2.16：段缓存挂到这个视频上。
-            // 上次译好的段直接复用（WatchTranslate：做好的段不重做、不重复收费），
-            // 这次只补没做过的段。
-            let cacheKey = entry?.id ?? path
-            engine.attach(key: cacheKey, duration: info.duration)
-            engine.language = language
-            if pretranslate {
-                // 预译按视频自己的时长算段数
-                let d = info.duration > 0 ? info.duration : 0
-                if d > 0 {
-                    engine.setDuration(d)
-                    pretranslateTotal = Int(ceil(d / Segment.length))
-                }
-            }
-            rebuildCues()
-            await pushCues()
-            // 恢复出来的字幕写回片库（片库里就能看到进度）
-            syncLibrary(currentEntry)
-
-            // 边看边解：按视频当前播放位置往后解。
-            // 字幕时间就是文件里的时间，也就是画面时间 —— 严格对齐，不追不赶。
-            var desktopChecked = false
-            var lastDiag = Date()
-            let lang = language
-            // 同时最多处理几段。台式机是本地模型，再多也是排队，
-            // 2 段 x 段内 3 块并发 = 6 个请求在飞。
-            let maxConcurrentSegments = 2
-            while !Task.isCancelled {
-                let now = await currentTime()
-                // 页面里字幕盖的状态也要看着：它要是没画出来，原生那条顶上
-                if Date().timeIntervalSince(lastDiag) > 5 {
-                    lastDiag = Date()
-                    if let diag = await pageDiag() {
-                        tapDiag = diag
-                        Diagnostics.send(["stage": "page-diag", "diag": diag, "sent": engine.sentCount])
-                    }
-                }
-                if !desktopChecked {
-                    desktopChecked = true
-                    var ok = false
-                    var err = ""
-                    do {
-                        ok = try await DesktopClient.shared.check()
-                    } catch {
-                        err = describe(error)
-                    }
-                    Diagnostics.send(["stage": "desktop-check", "ok": ok, "error": err])
-                }
-
-                // 当前段 + 后面 3 段：都备好了，字幕才不会断。
-                // 已经做过的段在缓存里，不会重做；拖进度条也只补新位置的段。
-                let current = Segment.index(of: now)
-                var want: [Int] = []
-                if pretranslateMode {
-                    // 预译：从最早的没做的段开始，一路往后。
-                    // （WatchTranslate：预译就是按顺序把整片跑完，不用等播放走到那儿。）
-                    var i = 0
-                    while i < max(pretranslateTotal, 1) {
-                        if engine.cache[i] == nil && !engine.running.contains(i) {
-                            want.append(i)
-                        }
-                        i += 1
-                    }
-                    // 整片都做完了就收工
-                    if want.isEmpty && pretranslateTotal > 0 && engine.cache.count >= pretranslateTotal {
-                        pretranslateMode = false
-                        statusLabel.text = "全片预译完成：\(pretranslateTotal) 段 · \(engine.cueCount) 句字幕"
-                        Diagnostics.send(["stage": "pretranslate-done", "segments": engine.cache.count,
-                                          "cues": engine.cueCount, "total": pretranslateTotal])
-                        break
-                    }
-                } else {
-                    for i in current...(current + 3) {
-                        if engine.cache[i] == nil && !engine.running.contains(i) {
-                            want.append(i)
-                        }
-                    }
-                }
-                let slots = max(0, maxConcurrentSegments - engine.running.count)
-                for idx in want.prefix(slots) {
-                    engine.begin(idx)
-                    let from = Segment.start(idx)
-                    Task { [weak self] in
-                        guard let self else { return }
-                        await self.processSegment(index: idx, from: from, file: target, lang: lang,
-                                                  remote: isHLS, headers: remoteHeaders)
-                        self.engine.end(idx)
-                    }
-                }
-
-                let ready = engine.readyUntil
-                downloadDecodeUntil = max(downloadDecodeUntil, ready)
-                if pretranslateMode {
-                    statusLabel.text = "预译中 \(engine.cache.count)/\(pretranslateTotal) 段 · \(engine.cueCount) 句"
-                } else {
-                    statusLabel.text = "画面 \(Int(now)) 秒 · 备到 \(Int(ready)) 秒 · 送了 \(engine.sentCount) 段 · 出 \(engine.cueCount) 句"
-                }
-                Diagnostics.send(["stage": "decode-progress", "now": now,
-                                  "decodedUntil": ready, "cues": cues.count,
-                                  "sent": engine.sentCount, "segments": engine.cache.count,
-                                  "pretranslate": pretranslateMode])
-                // 有活干的时候少歇一会儿，别白白浪费时间
-                try? await Task.sleep(nanoseconds: 400_000_000)
-            }
+            await runSegmentLoop(source: isHLS ? .remote(target, headers: remoteHeaders) : .local(target),
+                                 cacheKey: entry?.id ?? path,
+                                 duration: info.duration,
+                                 pretranslate: pretranslate)
             syncLibrary(entry)
         } catch {
             if Task.isCancelled || isCancellation(error) { return }
@@ -1036,6 +960,295 @@ final class BrowserViewController: UIViewController {
             syncLibrary(entry)
         }
         // 2.11：视频文件留在片库里，删不删由用户自己决定
+    }
+
+    /// 段循环：按段取音频 -> 识别 -> 翻译 -> 按段缓存
+    ///
+    /// source 决定每一段的音频从哪儿来：
+    ///   · .local    本地已经下好的整个视频（老路）
+    ///   · .remote   HLS 之类没法整份下下来的，直接从远端地址取
+    ///   · .ranged   2.17：只拉这一段音频自己那几个字节，回来重封装再解
+    private func runSegmentLoop(source: SegmentAudioSource,
+                                cacheKey: String,
+                                duration: Double,
+                                pretranslate: Bool) async {
+        // 2.16：段缓存挂到这个视频上。
+        // 上次译好的段直接复用（WatchTranslate：做好的段不重做、不重复收费），
+        // 这次只补没做过的段。
+        engine.attach(key: cacheKey, duration: duration)
+        engine.language = language
+        if pretranslate {
+            // 预译按视频自己的时长算段数
+            let d = duration > 0 ? duration : 0
+            if d > 0 {
+                engine.setDuration(d)
+                pretranslateTotal = Int(ceil(d / Segment.length))
+            }
+        }
+        rebuildCues()
+        await pushCues()
+        // 恢复出来的字幕写回片库（片库里就能看到进度）
+        syncLibrary(currentEntry)
+
+        // 边看边解：按视频当前播放位置往后解。
+        // 字幕时间就是文件里的时间，也就是画面时间 —— 严格对齐，不追不赶。
+        var desktopChecked = false
+        var lastDiag = Date()
+        let lang = language
+        // 同时最多处理几段。台式机是本地模型，再多也是排队，
+        // 2 段 x 段内 3 块并发 = 6 个请求在飞。
+        let maxConcurrentSegments = 2
+        while !Task.isCancelled {
+            let now = await currentTime()
+            // 页面里字幕盖的状态也要看着：它要是没画出来，原生那条顶上
+            if Date().timeIntervalSince(lastDiag) > 5 {
+                lastDiag = Date()
+                if let diag = await pageDiag() {
+                    tapDiag = diag
+                    Diagnostics.send(["stage": "page-diag", "diag": diag, "sent": engine.sentCount])
+                }
+            }
+            if !desktopChecked {
+                desktopChecked = true
+                var ok = false
+                var err = ""
+                do {
+                    ok = try await DesktopClient.shared.check()
+                } catch {
+                    err = describe(error)
+                }
+                Diagnostics.send(["stage": "desktop-check", "ok": ok, "error": err])
+            }
+
+            // 当前段 + 后面 3 段：都备好了，字幕才不会断。
+            // 已经做过的段在缓存里，不会重做；拖进度条也只补新位置的段。
+            let current = Segment.index(of: now)
+            var want: [Int] = []
+            if pretranslateMode {
+                // 预译：从最早的没做的段开始，一路往后。
+                // （WatchTranslate：预译就是按顺序把整片跑完，不用等播放走到那儿。）
+                var i = 0
+                while i < max(pretranslateTotal, 1) {
+                    if engine.cache[i] == nil && !engine.running.contains(i) {
+                        want.append(i)
+                    }
+                    i += 1
+                }
+                // 整片都做完了就收工
+                if want.isEmpty && pretranslateTotal > 0 && engine.cache.count >= pretranslateTotal {
+                    pretranslateMode = false
+                    statusLabel.text = "全片预译完成：\(pretranslateTotal) 段 · \(engine.cueCount) 句字幕"
+                    Diagnostics.send(["stage": "pretranslate-done", "segments": engine.cache.count,
+                                      "cues": engine.cueCount, "total": pretranslateTotal])
+                    break
+                }
+            } else {
+                for i in current...(current + 3) {
+                    if engine.cache[i] == nil && !engine.running.contains(i) {
+                        want.append(i)
+                    }
+                }
+            }
+            let slots = max(0, maxConcurrentSegments - engine.running.count)
+            for idx in want.prefix(slots) {
+                engine.begin(idx)
+                let from = Segment.start(idx)
+                Task { [weak self] in
+                    guard let self else { return }
+                    await self.processSegment(index: idx, from: from, source: source, lang: lang)
+                    self.engine.end(idx)
+                }
+            }
+
+            let ready = engine.readyUntil
+            downloadDecodeUntil = max(downloadDecodeUntil, ready)
+            if pretranslateMode {
+                statusLabel.text = "预译中 \(engine.cache.count)/\(pretranslateTotal) 段 · \(engine.cueCount) 句"
+            } else {
+                statusLabel.text = "画面 \(Int(now)) 秒 · 备到 \(Int(ready)) 秒 · 送了 \(engine.sentCount) 段 · 出 \(engine.cueCount) 句"
+            }
+            Diagnostics.send(["stage": "decode-progress", "now": now,
+                              "decodedUntil": ready, "cues": cues.count,
+                              "sent": engine.sentCount, "segments": engine.cache.count,
+                              "pretranslate": pretranslateMode])
+            // 有活干的时候少歇一会儿，别白白浪费时间
+            try? await Task.sleep(nanoseconds: 400_000_000)
+        }
+        syncLibrary(currentEntry)
+    }
+
+    // MARK: - 2.17：只取音（不下整个视频）
+
+    /// 2.17 的主路：字幕不等整份视频。
+    ///
+    /// 以前要等 47 MB 全下完才开始译字幕，现在每一段只拉它自己的那几个字节：
+    ///   · 采样表算出「这一段音频在原文件的哪个区间」；
+    ///   · Range 只要那几个字节，回来重封装成一个小 mp4；
+    ///   · AVAssetReader 解出来 -> 识别 -> 翻译 -> 按段缓存。
+    ///
+    /// 整份视频照旧在后台下（片库和「导出带字幕成品」要它），但它不挡字幕。
+    private func runAudioOnly(pretranslate: Bool,
+                              info: (url: URL, time: Double, duration: Double, kind: String, playing: Bool),
+                              source: Mp4AudioSource,
+                              cookieHeader: String?,
+                              referer: String,
+                              userAgent: String,
+                              title: String,
+                              path: String) async -> Bool {
+        // 先自检一小段（3 秒）：只取字节这条路要是解不出声音，现在就退回整份下载，
+        // 别等译到一半才发现白忙。
+        do {
+            let probe = try await MediaDownloader.fetchAudioOnly(url: info.url,
+                                                                 cookieHeader: cookieHeader,
+                                                                 referer: referer, userAgent: userAgent,
+                                                                 source: source, from: 0, seconds: 3)
+            let tmp = try MediaDownloader.writeTemp(probe, name: "yimu-probe")
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            let rep = try await MediaDownloader.decodeReport(file: tmp, from: 0, seconds: 0, cueBase: 0)
+            Diagnostics.send(["stage": "audio-only-selftest", "ok": rep.pcmBytes >= 1000,
+                              "pcm": rep.pcmBytes, "peak": rep.peak])
+            if rep.pcmBytes < 1000 { return false }
+        } catch {
+            Diagnostics.send(["stage": "audio-only-selftest", "ok": false, "error": describe(error)])
+            return false
+        }
+        LibraryPaths.ensure()
+        // 先把片库记录建起来（段缓存挂在它的 id 上，跟老路一致）
+        let name = "\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(6)).mp4"
+        let file = LibraryPaths.video.appendingPathComponent(name)
+        FileManager.default.createFile(atPath: file.path, contents: nil)
+        let entry = VideoLibrary.shared.register(title: title,
+                                                 sourceURL: info.url.absoluteString,
+                                                 sourcePath: path,
+                                                 fileName: name,
+                                                 byteSize: 0,
+                                                 duration: info.duration)
+        currentEntry = entry
+        playerButton.isEnabled = true
+
+        // 整份视频丢后台下：片库要它，但字幕不等它
+        let download = Task { [weak self] in
+            await self?.downloadWholeFile(url: info.url, target: file,
+                                          cookieHeader: cookieHeader, referer: referer,
+                                          userAgent: userAgent, entryId: entry.id)
+        }
+        statusLabel.text = "只取音轨：正在拉这一段需要的音频（不用下整个视频）"
+        Diagnostics.send(["stage": "audio-only-start", "id": entry.id,
+                          "duration": info.duration, "audioBytes": source.track.totalAudioBytes])
+
+        await runSegmentLoop(source: .ranged(url: info.url, cookieHeader: cookieHeader,
+                                             referer: referer, userAgent: userAgent,
+                                             source: source),
+                             cacheKey: entry.id,
+                             duration: info.duration,
+                             pretranslate: pretranslate)
+        _ = await download.value
+        return true
+    }
+
+    /// 把整份视频下到片库（后台跑）。字幕不用等它。
+    private func downloadWholeFile(url: URL, target: URL,
+                                   cookieHeader: String?,
+                                   referer: String, userAgent: String,
+                                   entryId: String) async {
+        let chunk: Int64 = 4 * 1024 * 1024
+        var downloaded: Int64 = 0
+        var total: Int64 = 0
+        do {
+            let handle = try FileHandle(forWritingTo: target)
+            defer { try? handle.close() }
+            var mode = "parallel"
+            do {
+                let head = try await MediaDownloader.fetchRaw(url: url, cookieHeader: cookieHeader,
+                                                            referer: referer, userAgent: userAgent,
+                                                            range: 0...(chunk - 1))
+                if head.status == 206 {
+                    total = head.totalLength ?? 0
+                    try handle.write(contentsOf: head.data)
+                    downloaded = Int64(head.data.count)
+                    downloadBytes = downloaded
+                    if total > downloaded { mode = "parallel" }
+                    else if total == downloaded { mode = "whole" }
+                    else { mode = "sequential" }
+                } else if head.status == 200 {
+                    try handle.write(contentsOf: head.data)
+                    downloaded = Int64(head.data.count)
+                    downloadBytes = downloaded
+                    total = downloaded
+                    mode = "whole"
+                }
+            } catch {
+                mode = "sequential"
+                Diagnostics.send(["stage": "bg-download-probe-error", "error": describe(error)])
+            }
+
+            if mode == "parallel" {
+                var ranges: [ClosedRange<Int64>] = []
+                var off = downloaded
+                while off < total {
+                    let end = min(off + chunk - 1, total - 1)
+                    ranges.append(off...end)
+                    off += chunk
+                }
+                // 后台只开 3 路，别把带宽占满 —— 字幕那几段还要用
+                let parallel = 3
+                var i = 0
+                while i < ranges.count {
+                    if Task.isCancelled { break }
+                    let upper = min(i + parallel, ranges.count)
+                    let batch = Array(ranges[i..<upper])
+                    var got = 0
+                    do {
+                        let parts = try await MediaDownloader.fetchBatch(url: url, cookieHeader: cookieHeader,
+                                                                        referer: referer, userAgent: userAgent,
+                                                                        ranges: batch)
+                        for (_, data) in parts {
+                            try handle.write(contentsOf: data)
+                            downloaded += Int64(data.count)
+                            got += data.count
+                        }
+                    } catch {
+                        for r in batch {
+                            if Task.isCancelled { break }
+                            let res = try await MediaDownloader.fetchRaw(url: url, cookieHeader: cookieHeader,
+                                                                        referer: referer, userAgent: userAgent,
+                                                                        range: r)
+                            try handle.write(contentsOf: res.data)
+                            downloaded += Int64(res.data.count)
+                            got += res.data.count
+                        }
+                    }
+                    downloadBytes = downloaded
+                    Diagnostics.send(["stage": "bg-download", "bytes": got, "total": total,
+                                      "downloaded": downloaded])
+                    i = upper
+                }
+            } else if mode == "sequential" {
+                while !Task.isCancelled {
+                    let res = try await MediaDownloader.fetchRaw(url: url, cookieHeader: cookieHeader,
+                                                                referer: referer, userAgent: userAgent,
+                                                                range: downloaded...(downloaded + chunk - 1))
+                    if res.data.isEmpty { break }
+                    try handle.write(contentsOf: res.data)
+                    downloaded += Int64(res.data.count)
+                    downloadBytes = downloaded
+                    if let t = res.totalLength, t > 0 { total = t }
+                    if total > 0 && downloaded >= total { break }
+                    if res.data.count < Int(chunk) { break }
+                }
+            }
+            Diagnostics.send(["stage": "bg-download-done", "bytes": downloaded, "total": total])
+        } catch {
+            Diagnostics.send(["stage": "bg-download-error", "error": describe(error)])
+        }
+        // 下完了把真实大小写回片库
+        let attrs = try? FileManager.default.attributesOfItem(atPath: target.path)
+        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? downloaded
+        if var e = VideoLibrary.shared.entries.first(where: { $0.id == entryId }) {
+            e.byteSize = size
+            VideoLibrary.shared.update(e)
+            if currentEntry?.id == e.id { currentEntry = e }
+        }
     }
 
     // MARK: - 段式处理（照 WatchTranslate 的 part）
@@ -1049,9 +1262,8 @@ final class BrowserViewController: UIViewController {
     }
 
     /// 处理一段：解出这一段的音频 -> 切成小块送去识别 -> 结果按段缓存
-    private func processSegment(index: Int, from: Double, file: URL, lang: String,
-                                remote: Bool, headers: [String: String]) async {
-        _ = await engine.process(index: index, from: from, file: file, remote: remote, headers: headers)
+    private func processSegment(index: Int, from: Double, source: SegmentAudioSource, lang: String) async {
+        _ = await engine.process(index: index, from: from, source: source)
         rebuildCues()
         await pushCues()
         // 存回片库：退出 App 再进来，字幕还在（段缓存也跟着在）
